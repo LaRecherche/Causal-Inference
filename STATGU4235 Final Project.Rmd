@@ -1,0 +1,2817 @@
+---
+title: "stat4235 final project"
+author: "i <3 anonymity"
+date: "`r Sys.Date()`"
+output: 
+  pdf_document: 
+    toc: TRUE
+    toc_depth: 5
+header-includes:
+  - \makeatletter
+  - \renewcommand\paragraph{\@startsection{paragraph}{4}{\z@}{-3.25ex\@plus -1ex \@minus -.2ex}{1.5ex \@plus .2ex}{\normalfont\normalsize\bfseries}}
+  - \renewcommand\subparagraph{\@startsection{subparagraph}{5}{\z@}{-3.25ex\@plus -1ex \@minus -.2ex}{1.5ex \@plus .2ex}{\normalfont\normalsize\bfseries}}
+  - \makeatother
+editor_options: 
+  chunk_output_type: console
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_chunk$set(warning = FALSE, message = FALSE)
+```
+
+### Loading/Organizing Data
+
+```{r libraries}
+### Libraries 
+library(haven) # for reading in .dta 
+library(tidyverse) # organizing/cleaning data 
+library(ggplot2) # plots 
+library(patchwork) # multiple plots at once 
+library(synthdid) # for SDiD, citation info in report PDF 
+```
+
+```{r loaddata, include=FALSE}
+### Read in replication data 
+og_df <- read_dta("/Users/linde/Downloads/study_2_replication_data.dta")
+head(og_df)
+```
+
+```{r inspect_NAs, results='hide'}
+### Inspect NAs for metadata (hiding so doesn't crowd pdf) 
+na_counts <- sapply(og_df, function(x) sum(is.na(x)))
+na_counts
+```
+
+```{r NAfix, results='hide'}
+### Fix the NA issues (again hiding so doesn't crowd pdf) 
+clean_df <- og_df 
+
+# Replace NAs in afd and npd with 0 since that's what I think it means 
+clean_df$afd[is.na(clean_df$afd)] <- 0
+clean_df$npd[is.na(clean_df$npd)] <- 0
+
+# Replace character 'NA' in all the stones variables with 0 
+all_stones <- grep("^stones", names(clean_df), value = TRUE)
+clean_df[all_stones] <- lapply(clean_df[all_stones], function(x) {
+  x[x == "NA"] <- "0"})
+
+# Replace character 'NA' in all the business_reg variables with 0 
+all_busreg <- grep("^business_reg", names(clean_df), value = TRUE)
+clean_df[all_busreg] <- lapply(clean_df[all_busreg], function(x) {
+  x[x == "NA"] <- "0"}) 
+
+clean_na_counts <- sapply(clean_df, function(x) sum(is.na(x)))
+"NA" %in% clean_df[all_stones]
+"NA" %in% clean_df[all_busreg]
+```
+
+```{r balancing}
+### Make the panel balanced 
+# Remove the 3 district-election rows with missing party data 
+# Since it's the same district-election for every party, I just choose spd 
+clean_df <- clean_df[!is.na(clean_df$spd), ]
+
+clean_df <- clean_df %>%
+  filter(dist_n != 861) # it only has data for 8 elections 
+```
+
+### Reimplementation: Main DiD
+
+#### The TWFE Model
+
+Since I'm unfamiliar with structural equation models, I had to look up how to create them. According to the videos I watched, there are 2 main ways to create a TWFE model: (1) creating a bunch of binary variables, and (2) constructing a 'within estimator'. I'm going with the latter since it seems easier and less space-consuming. Credit to Spur Economics' 'Tutorial 3 - Fixed Effects Within Estimator' [YouTube video](https://www.youtube.com/watch?v=h442wTYoXog&t=11s) (hyperlinked), which provided the following equations to work with:
+
+1.  $y_{it} = \alpha + \beta x_{it} + \mu_{i} + \gamma_{t} + \epsilon_{it}$, similar to B&C's model: $y_{de} = \alpha_{d} + \beta(T_{d} post_{e}) + \theta_{e} + \epsilon_{d}$ where the *treated* variable represents the interaction of $T_{d}$ and $post_{e}$
+
+2.  $\bar{y}_{t} = \alpha + \beta \bar{x}_{t} + \gamma_{t} + \bar{\epsilon}_{t}$, averaging over districts
+
+3.  $\bar{y}_{i} = \alpha + \beta \bar{x}_{i} + \mu_{i} + \bar{\epsilon}_{i}$, averaging over elections
+
+4.  $\bar{\bar{y}} = \alpha + \beta \bar{\bar{x}} + \bar{\bar{\epsilon}}$, averaging over both districts and elections
+
+5.  $(y_{it} - y_{i} - y_{t} + \bar{\bar{y}}) = \beta(x_{it} - x_{i} - x_{t} + \bar {\bar{x}}) + (\epsilon_{it} - \epsilon_{i} - \epsilon_{t} + \bar{\bar{\epsilon}})$, what allows $\beta$ estimation
+
+A main difference between the equations shown in the video and the equation used by B&C is that the latter cluster the residuals by district. I will also have to account for the AfD not existing in 2011 and thus unbalancing the panel. I believe that just excluding it from the estimation sample (only for AfD, not for the other outcomes) will work, and in his 12/03 office hours, TA Jonas confirmed this.
+
+#### Preparing TWFE Means
+
+##### Outcome Variables
+
+```{r afd_means}
+### AfD 
+# Need to exclude 2011 since AfD didn't exist yet 
+afd_df <- subset(clean_df, year != 2011)
+
+# Now the means 
+afd_bar <- mean(afd_df$afd)
+afd_d <- ave(afd_df$afd, afd_df$dist_n, FUN = mean)
+afd_e <- ave(afd_df$afd, afd_df$counter_all_ele, FUN = mean)
+afd_df$afd_within <- afd_df$afd - afd_d - afd_e + afd_bar
+```
+
+```{r spd_means}
+### SPD 
+spd_bar <- mean(clean_df$spd)
+spd_d <- ave(clean_df$spd, clean_df$dist_n, FUN = mean)
+spd_e <- ave(clean_df$spd, clean_df$counter_all_ele, FUN = mean)
+clean_df$spd_within <- clean_df$spd - spd_d - spd_e + spd_bar
+```
+
+```{r cdu_means}
+### CDU 
+cdu_bar <- mean(clean_df$cdu)
+cdu_d <- ave(clean_df$cdu, clean_df$dist_n, FUN = mean)
+cdu_e <- ave(clean_df$cdu, clean_df$counter_all_ele, FUN = mean)
+clean_df$cdu_within <- clean_df$cdu - cdu_d - cdu_e + cdu_bar
+```
+
+```{r green_means}
+### Green Party 
+green_bar <- mean(clean_df$green)
+green_d <- ave(clean_df$green, clean_df$dist_n, FUN = mean)
+green_e <- ave(clean_df$green, clean_df$counter_all_ele, FUN = mean)
+clean_df$green_within <- clean_df$green - green_d - green_e + green_bar
+```
+
+```{r fdp_means}
+### FDP 
+fdp_bar <- mean(clean_df$fdp)
+fdp_d <- ave(clean_df$fdp, clean_df$dist_n, FUN = mean)
+fdp_e <- ave(clean_df$fdp, clean_df$counter_all_ele, FUN = mean)
+clean_df$fdp_within <- clean_df$fdp - fdp_d - fdp_e + fdp_bar
+```
+
+```{r linke_means}
+### Die Linke 
+linke_bar <- mean(clean_df$left)
+linke_d <- ave(clean_df$left, clean_df$dist_n, FUN = mean)
+linke_e <- ave(clean_df$left, clean_df$counter_all_ele, FUN = mean)
+clean_df$linke_within <- clean_df$left - linke_d - linke_e + linke_bar
+```
+
+```{r turnout_means}
+### Turnout 
+turnout_bar <- mean(clean_df$turnout)
+turnout_d <- ave(clean_df$turnout, clean_df$dist_n, FUN = mean)
+turnout_e <- ave(clean_df$turnout, clean_df$counter_all_ele, FUN = mean)
+clean_df$turnout_within <- clean_df$turnout - turnout_d - turnout_e + turnout_bar
+```
+
+##### Treatment Variable
+
+```{r treated_means}
+### Treatment 
+treat_bar <- mean(clean_df$treated)
+treat_d <- ave(clean_df$treated, clean_df$dist_n, FUN = mean)
+treat_e <- ave(clean_df$treated, clean_df$counter_all_ele, FUN = mean)
+clean_df$treat_within <- clean_df$treated - treat_d - treat_e + treat_bar 
+
+# Also repeat for the afd_df so can run OLS 
+treat_bar_afd <- mean(afd_df$treated)
+treat_d_afd <- ave(afd_df$treated, afd_df$dist_n, FUN = mean)
+treat_e_afd <- ave(afd_df$treated, afd_df$counter_all_ele, FUN = mean)
+afd_df$treat_within <- afd_df$treated - treat_d_afd - treat_e_afd + treat_bar_afd
+```
+
+#### Running the TWFE Model
+
+As per the earlier note, I have to cluster the errors by district. Information on how to do the manual calculations is from [Markus Conrad's RBloggers post](https://www.r-bloggers.com/2021/05/clustered-standard-errors-with-r/), as well as a video it linked to, 13statistician13's ['The Mean and Variance of Estimated Regression Parameters in a Full Rank Gauss-Markov Linear Model'](https://www.youtube.com/watch?v=jyBtfhQsf44) (these resources are hyperlinked).
+
+```{r secl_function}
+cluster_se <- function(model, df) {
+  manse_x <- model.matrix(model)
+  u_se <- residuals(model)
+  n_se <- nobs(model)
+  p_se <- ncol(manse_x)
+  d4cluster <- df[rownames(manse_x), "dist_n", drop = TRUE]
+  n_cl <- length(unique(d4cluster))
+  crossx_inv <- solve(crossprod(manse_x), diag(p_se))
+  cluster_rows <- rowsum(manse_x * as.numeric(u_se), d4cluster)
+  omega <- ((n_se - 1) / (n_se - p_se)) *
+    (n_cl / (n_cl - 1)) * crossprod(cluster_rows)
+
+  sqrt(diag(crossx_inv %*% omega %*% crossx_inv))
+}
+```
+
+```{r gen_twfe}
+# Info on excluding intercept term from: 
+# https://stackoverflow.com/questions/14216893/how-to-remove-intercept-in-r 
+
+# AfD 
+afd_twfe <- lm(afd_within ~ 0 + treat_within, data = afd_df)
+
+# SPD 
+spd_twfe <- lm(spd_within ~ 0 + treat_within, data = clean_df) 
+
+# CDU 
+cdu_twfe <- lm(cdu_within ~ 0 + treat_within, data = clean_df)
+
+# Green Party 
+green_twfe <- lm(green_within ~ 0 + treat_within, data = clean_df) 
+
+# FDP 
+fdp_twfe <- lm(fdp_within ~ 0 + treat_within, data = clean_df) 
+
+# Die Linke 
+linke_twfe <- lm(linke_within ~ 0 + treat_within, data = clean_df) 
+
+# Turnout 
+turnout_twfe <- lm(turnout_within ~ 0 + treat_within, data = clean_df)
+```
+
+#### Plot
+
+```{r prepare_gendidresults}
+### Prepare new df for ggplot 
+twfe_all_results <- data.frame(
+  Party = c("AfD", "CDU", "FDP", "Green Party", "SPD", "Die Linke", "Turnout"),
+
+  Estimate = c(
+    coef(afd_twfe)[1],
+    coef(cdu_twfe)[1],
+    coef(fdp_twfe)[1],
+    coef(green_twfe)[1],
+    coef(spd_twfe)[1],
+    coef(linke_twfe)[1],
+    coef(turnout_twfe)[1]),
+
+  ClusteredSE = c(
+    cluster_se(afd_twfe, afd_df)[1],
+    cluster_se(cdu_twfe, clean_df)[1],
+    cluster_se(fdp_twfe, clean_df)[1],
+    cluster_se(green_twfe, clean_df)[1],
+    cluster_se(spd_twfe, clean_df)[1],
+    cluster_se(linke_twfe, clean_df)[1],
+    cluster_se(turnout_twfe, clean_df)[1])
+)
+
+twfe_all_results$Lower <-
+  twfe_all_results$Estimate - 1.96 * twfe_all_results$ClusteredSE
+twfe_all_results$Upper <-
+  twfe_all_results$Estimate + 1.96 * twfe_all_results$ClusteredSE
+```
+
+```{r gendid_plot, fig.width=12, fig.height=5}
+### Plot 
+ggplot(twfe_all_results, aes(x = Estimate, y = Party)) +
+  geom_point() +
+  
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed") +
+  
+  geom_errorbar(
+    aes(xmin = Lower, xmax = Upper),
+    width = 0,
+    orientation = "y") +
+
+  geom_text(aes(label = round(Estimate, 2)), vjust = -1) + # figure out AfD - sign issue
+
+  labs(
+    title = "ATT Estimate for Each Party/Outcome",
+    x = "TWFE ATT Estimate") +
+
+  scale_y_discrete(
+    limits = c(
+      "Turnout", "Die Linke", "SPD", "Green Party", "FDP", "CDU", "AfD")) +
+
+  theme_minimal() 
+```
+
+### Reimplementation: SDiD
+
+#### Running SDiD
+
+DON'T YOU DARE EDIT THIS NEXT CELL; DON'T DO IT; YOU HAVE BEEN WARNED
+
+DON'T TOUCH IT
+
+DON'T
+
+```{r sdid, cache=TRUE}
+### Running SDiD 
+## NB: takes ~1 hr to run 
+# AfD 
+afd_sdid_df <- afd_df %>%
+  transmute(
+    unit = dist_n,
+    time = counter_all_ele,
+    outcome = afd,
+    treatment = treated)
+afd_sdid_df <- as.data.frame(afd_sdid_df)
+
+afd_setup <- panel.matrices(
+  afd_sdid_df,
+  unit = "unit",
+  time = "time",
+  outcome = "outcome",
+  treatment = "treatment")
+
+att_afd_sdid <- synthdid_estimate(afd_setup$Y, afd_setup$N0, afd_setup$T0)
+afd_sdid_se <- sqrt(vcov(att_afd_sdid, method = "placebo")) # have to use instead of cluster_se(), because the synthdid objects are particular 
+
+# SPD 
+spd_sdid_df <- clean_df %>%
+  transmute(
+    unit = dist_n,
+    time = counter_all_ele,
+    outcome = spd,
+    treatment = treated)
+spd_sdid_df <- as.data.frame(spd_sdid_df)
+
+spd_setup <- panel.matrices(
+  spd_sdid_df,
+  unit = "unit",
+  time = "time",
+  outcome = "outcome",
+  treatment = "treatment")
+
+att_spd_sdid <- synthdid_estimate(spd_setup$Y, spd_setup$N0, spd_setup$T0)
+spd_sdid_se <- sqrt(vcov(att_spd_sdid, method = "placebo"))
+
+# CDU 
+cdu_sdid_df <- clean_df %>%
+  transmute(
+    unit = dist_n,
+    time = counter_all_ele,
+    outcome = cdu,
+    treatment = treated)
+cdu_sdid_df <- as.data.frame(cdu_sdid_df)
+
+cdu_setup <- panel.matrices(
+  cdu_sdid_df,
+  unit = "unit",
+  time = "time",
+  outcome = "outcome",
+  treatment = "treatment")
+
+att_cdu_sdid <- synthdid_estimate(cdu_setup$Y, cdu_setup$N0, cdu_setup$T0)
+cdu_sdid_se <- sqrt(vcov(att_cdu_sdid, method = "placebo"))
+
+# Green Party 
+green_sdid_df <- clean_df %>%
+  transmute(
+    unit = dist_n,
+    time = counter_all_ele,
+    outcome = green,
+    treatment = treated)
+green_sdid_df <- as.data.frame(green_sdid_df)
+
+green_setup <- panel.matrices(
+  green_sdid_df,
+  unit = "unit",
+  time = "time",
+  outcome = "outcome",
+  treatment = "treatment")
+
+att_green_sdid <- synthdid_estimate(green_setup$Y, green_setup$N0, green_setup$T0)
+green_sdid_se <- sqrt(vcov(att_green_sdid, method = "placebo"))
+
+# FDP 
+fdp_sdid_df <- clean_df %>%
+  transmute(
+    unit = dist_n,
+    time = counter_all_ele,
+    outcome = fdp,
+    treatment = treated)
+fdp_sdid_df <- as.data.frame(fdp_sdid_df)
+
+fdp_setup <- panel.matrices(
+  fdp_sdid_df,
+  unit = "unit",
+  time = "time",
+  outcome = "outcome",
+  treatment = "treatment")
+
+att_fdp_sdid <- synthdid_estimate(fdp_setup$Y, fdp_setup$N0, fdp_setup$T0)
+fdp_sdid_se <- sqrt(vcov(att_fdp_sdid, method = "placebo"))
+
+# Die Linke 
+linke_sdid_df <- clean_df %>%
+  transmute(
+    unit = dist_n,
+    time = counter_all_ele,
+    outcome = left,
+    treatment = treated)
+linke_sdid_df <- as.data.frame(linke_sdid_df)
+
+linke_setup <- panel.matrices(
+  linke_sdid_df,
+  unit = "unit",
+  time = "time",
+  outcome = "outcome",
+  treatment = "treatment")
+
+att_linke_sdid <- synthdid_estimate(linke_setup$Y, linke_setup$N0, linke_setup$T0)
+linke_sdid_se <- sqrt(vcov(att_linke_sdid, method = "placebo"))
+
+# Turnout 
+turnout_sdid_df <- clean_df %>%
+  transmute(
+    unit = dist_n,
+    time = counter_all_ele,
+    outcome = turnout,
+    treatment = treated)
+turnout_sdid_df <- as.data.frame(turnout_sdid_df)
+
+turnout_setup <- panel.matrices(
+  turnout_sdid_df,
+  unit = "unit",
+  time = "time",
+  outcome = "outcome",
+  treatment = "treatment")
+
+att_turnout_sdid <- synthdid_estimate(turnout_setup$Y, turnout_setup$N0, turnout_setup$T0)
+turnout_sdid_se <- sqrt(vcov(att_turnout_sdid, method = "placebo"))
+```
+
+UNDER NO CIRCUMSTANCES SHOULD YOU EDIT THE ABOVE CELL
+
+DO NOT EVEN LOOK AT IT
+
+DON'T DO ANYTHING
+
+#### Table + Plots
+
+```{r sdid_table, results='asis'}
+### SDiD Results Table 
+sdid_results <- data.frame(
+  Party = c("AfD", "CDU", "FDP", "Green Party", "SPD", "Die Linke", "Turnout"),
+  ATT = c(
+    att_afd_sdid,
+    att_cdu_sdid,
+    att_fdp_sdid,
+    att_green_sdid,
+    att_spd_sdid,
+    att_linke_sdid,
+    att_turnout_sdid),
+  
+  SE = c(
+    afd_sdid_se,
+    cdu_sdid_se,
+    fdp_sdid_se,
+    green_sdid_se,
+    spd_sdid_se,
+    linke_sdid_se,
+    turnout_sdid_se)
+)
+
+sdid_results$z <- sdid_results$ATT/sdid_results$SE
+sdid_results$pval <- 2*pnorm(-abs(sdid_results$z))
+sdid_results$sig <- ifelse(sdid_results$pval < 0.001, "***",  
+  ifelse(sdid_results$pval < 0.01, "**",
+         ifelse(sdid_results$pval < 0.05, "*", 
+                ifelse(sdid_results$pval < 0.1, ".", ""))))
+
+knitr::kable(
+  sdid_results, 
+  format = "latex",
+  digits = 2,
+  booktabs = FALSE,
+  caption = "SDiD Replication Results"
+)
+```
+
+```{r sdid_plotprep}
+# AfD SDiD PT 
+afd_sdid_plot <- plot(att_afd_sdid) + 
+  labs(title = "AfD SDiD Results")
+ 
+# SPD SDiD PT
+spd_sdid_plot <- plot(att_spd_sdid) + 
+  labs(title = "SPD SDiD Results")
+ 
+# CDU SDiD PT
+cdu_sdid_plot <- plot(att_cdu_sdid) + 
+  labs(title = "CDU SDiD Results")
+ 
+# Green Party SDiD PT
+green_sdid_plot <- plot(att_green_sdid) + 
+  labs(title = "Green Party SDiD Results")
+
+# FDP SDiD PT
+fdp_sdid_plot <- plot(att_fdp_sdid) + 
+  labs(title = "FDP SDiD Results")
+
+# Die Linke SDiD PT
+linke_sdid_plot <- plot(att_linke_sdid) + 
+  labs(title = "Die Linke SDiD Results")
+
+# Turnout SDiD PT
+turnout_sdid_plot <- plot(att_turnout_sdid) + 
+  labs(title = "Turnout SDiD Results")
+```
+
+```{r sdid_patchplot, fig.width=16, fig.height=5}
+### Patchwork SDiD plot 
+# Resource: https://stackoverflow.com/questions/61077254/combine-and-merge-legends-in-ggplot2-with-patchwork 
+(afd_sdid_plot | cdu_sdid_plot | fdp_sdid_plot)/(spd_sdid_plot | green_sdid_plot | linke_sdid_plot)/turnout_sdid_plot + plot_layout(guides = "collect")
+```
+
+### Election Isolation
+
+As mentioned in Section 2.2 of my report, B&C tested whether limiting the election pool to only local elections would impact the DiD estimate, and found that it didn't. Below, I test whether a similar conclusion can be drawn for the national and European election pools.
+
+#### National Elections
+
+##### Running Main DiD
+
+```{r withinest_function}
+### National level prep 
+nat_df <- clean_df %>% filter(election == "National") # first make new df 
+
+# Function to repeat the equations from earlier 
+add_within <- function(df, party, elect = "all") {
+  election_values <- c(
+    nat = "National",
+    euro = "European",
+    local = "Local")
+
+  if (elect != "all") {
+    election_level <- election_values[[elect]]
+    df <- df[df$election == election_level, , drop = FALSE]}
+
+  for (i in party) {
+    bar <- mean(df[[i]], na.rm = TRUE)
+    d_mean <- ave(df[[i]], df$dist_n, FUN = mean)
+    e_mean <- ave(df[[i]], df$counter_all_ele, FUN = mean)
+
+    new_val <- paste(elect, i, "within", sep = "_")
+    df[[new_val]] <- df[[i]] - d_mean - e_mean + bar
+  }
+
+  df
+}
+
+# AfD 
+nat_afd_df <- add_within(nat_df, "afd", elect = "nat")
+
+# SPD 
+nat_spd_df <- add_within(nat_df, "spd", elect = "nat")
+
+# CDU 
+nat_cdu_df <- add_within(nat_df, "cdu", elect = "nat")
+
+# Green Party 
+nat_green_df <- add_within(nat_df, "green", elect = "nat")
+
+# FDP 
+nat_fdp_df <- add_within(nat_df, "fdp", elect = "nat")
+
+# Die Linke 
+nat_linke_df <- add_within(nat_df, "left", elect = "nat")
+
+# Turnout 
+nat_turnout_df <- add_within(nat_df, "turnout", elect = "nat")
+
+# Treatment 
+nat_treat_df <- add_within(nat_df, "treated", elect = "nat")
+```
+
+```{r nat_model}
+### National level model creation 
+# AfD 
+nat_afd_twfe <- lm(nat_afd_within ~ 0 + treat_within, data = nat_afd_df)
+
+# SPD 
+nat_spd_twfe <- lm(nat_spd_within ~ 0 + treat_within, data = nat_spd_df)
+
+# CDU 
+nat_cdu_twfe <- lm(nat_cdu_within ~ 0 + treat_within, data = nat_cdu_df)
+
+# Green Party 
+nat_green_twfe <- lm(nat_green_within ~ 0 + treat_within, data = nat_green_df)
+
+# FDP 
+nat_fdp_twfe <- lm(nat_fdp_within ~ 0 + treat_within, data = nat_fdp_df)
+
+# Die Linke 
+nat_linke_twfe <- lm(nat_left_within ~ 0 + treat_within, data = nat_linke_df)
+
+# Turnout 
+nat_turnout_twfe <- lm(nat_turnout_within ~ 0 + treat_within, data = nat_turnout_df)
+```
+
+##### National Plot
+
+```{r natplot_prep}
+### Prepare for ggplot 
+nat_twfe_all_results <- data.frame(
+  Party = c("AfD", "CDU", "FDP", "Green Party", "SPD", "Die Linke", "Turnout"),
+  
+  Estimate = c(
+    coef(nat_afd_twfe)[1],
+    coef(nat_cdu_twfe)[1],
+    coef(nat_fdp_twfe)[1], 
+    coef(nat_green_twfe)[1], 
+    coef(nat_spd_twfe)[1], 
+    coef(nat_linke_twfe)[1], 
+    coef(nat_turnout_twfe)[1]), 
+  
+  ClusteredSE = c(
+    cluster_se(nat_afd_twfe, nat_df)[1],
+    cluster_se(nat_cdu_twfe, nat_df)[1], 
+    cluster_se(nat_fdp_twfe, nat_df)[1], 
+    cluster_se(nat_green_twfe, nat_df)[1], 
+    cluster_se(nat_spd_twfe, nat_df)[1], 
+    cluster_se(nat_linke_twfe, nat_df)[1], 
+    cluster_se(nat_turnout_twfe, nat_df)[1]) 
+)
+
+nat_twfe_all_results$Lower <- 
+  nat_twfe_all_results$Estimate - 1.96 * nat_twfe_all_results$ClusteredSE
+nat_twfe_all_results$Upper <- 
+  nat_twfe_all_results$Estimate + 1.96 * nat_twfe_all_results$ClusteredSE
+
+# Table for paper reference vals 
+nat_twfe_all_results$z <- nat_twfe_all_results$Estimate/nat_twfe_all_results$ClusteredSE
+nat_twfe_all_results$pval <- 2*pnorm(-abs(nat_twfe_all_results$z))
+nat_twfe_all_results$sig <- ifelse(nat_twfe_all_results$pval < 0.001, "***",
+                                    ifelse(nat_twfe_all_results$pval < 0.01, "**",
+                                           ifelse(nat_twfe_all_results$pval < 0.05, "*", 
+                                                  ifelse(nat_twfe_all_results$pval < 0.1, ".", ""))))
+
+knitr::kable(
+  nat_twfe_all_results, 
+  format = "latex",
+  digits = 2,
+  booktabs = FALSE,
+  caption = "DiD - National Only"
+)
+```
+
+```{r natplot, fig.width=16, fig.height=5}
+### Plot 
+ggplot(nat_twfe_all_results, aes(x = Estimate, y = Party)) +
+  geom_point() +
+  
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed") +
+  
+  geom_errorbar(
+    aes(xmin = Lower, xmax = Upper),
+    width = 0,
+    orientation = "y") +
+  
+  geom_text(aes(label = round(Estimate, 2)), vjust = -1) + # figure out AfD - sign issue
+  
+  labs(
+    title = "ATT Estimate for Each Party/Outcome",
+    subtitle = "National Elections Only", 
+    x = "TWFE ATT Estimate") +
+  
+  scale_y_discrete(
+    limits = c(
+      "Turnout", "Die Linke", "SPD", "Green Party", "FDP", "CDU", "AfD")) +
+  
+  theme_minimal() 
+```
+
+```{r afd_natPTplot}
+### AfD Nat PT Plot 
+afd_nat_plot <- nat_df %>%
+  group_by(dist_n) %>%
+  mutate(treated_d = any(treated == 1)) %>% 
+  ungroup() %>%
+  group_by(year, treated_d) %>%
+  summarise(mean_afd = mean(afd), .groups = "drop") %>%
+  
+  ggplot(aes(year, mean_afd, col = factor(treated_d), group = treated_d)) +
+  
+  geom_line() +
+  
+  geom_point() +
+  
+  scale_x_continuous(breaks = sort(unique(nat_df$year))) + 
+  
+  labs(
+    title = "AfD PT National",
+    x = "Election Year",
+    y = "Avg AfD PPVS") +
+ 
+   theme_minimal()
+```
+
+```{r spd_natPTplot}
+### SPD Nat PT Plot 
+spd_nat_plot <- nat_spd_df %>%
+  group_by(dist_n) %>%
+  mutate(treated_d = any(treated == 1)) %>% 
+  ungroup() %>%
+  group_by(year, treated_d) %>%
+  summarise(mean_spd = mean(spd), .groups = "drop") %>%
+  
+  ggplot(aes(year, mean_spd, col = factor(treated_d), group = treated_d)) +
+  
+  geom_line() +
+  
+  geom_point() +
+  
+  scale_x_continuous(breaks = sort(unique(nat_green_df$year))) + 
+  
+  labs(
+    title = "SPD PT National",
+    x = "Election Year",
+    y = "Avg SPD PPVS") +
+ 
+   theme_minimal()
+```
+
+```{r cdu_natPTplot}
+### CDU Nat PT Plot 
+cdu_nat_plot <- nat_cdu_df %>%
+  group_by(dist_n) %>%
+  mutate(treated_d = any(treated == 1)) %>% 
+  ungroup() %>%
+  group_by(year, treated_d) %>%
+  summarise(mean_cdu = mean(cdu), .groups = "drop") %>%
+  
+  ggplot(aes(year, mean_cdu, col = factor(treated_d), group = treated_d)) +
+  
+  geom_line() +
+  
+  geom_point() +
+  
+  scale_x_continuous(breaks = sort(unique(nat_cdu_df$year))) + 
+  
+  labs(
+    title = "CDU PT National",
+    x = "Election Year",
+    y = "Avg CDU PPVS") +
+ 
+   theme_minimal()
+```
+
+```{r green_natPTplot}
+### Green Party Nat PT Plot 
+green_nat_plot <- nat_green_df %>%
+  group_by(dist_n) %>%
+  mutate(treated_d = any(treated == 1)) %>% 
+  ungroup() %>%
+  group_by(year, treated_d) %>%
+  summarise(mean_green = mean(green), .groups = "drop") %>%
+  
+  ggplot(aes(year, mean_green, col = factor(treated_d), group = treated_d)) +
+  
+  geom_line() +
+  
+  geom_point() +
+  
+  scale_x_continuous(breaks = sort(unique(nat_green_df$year))) + 
+  
+  labs(
+    title = "Green PT National",
+    x = "Election Year",
+    y = "Avg Green Party PPVS") +
+ 
+   theme_minimal()
+```
+
+```{r fdp_natPTplot}
+### FDP Nat PT Plot 
+fdp_nat_plot <- nat_fdp_df %>%
+  group_by(dist_n) %>%
+  mutate(treated_d = any(treated == 1)) %>% 
+  ungroup() %>%
+  group_by(year, treated_d) %>%
+  summarise(mean_fdp = mean(fdp), .groups = "drop") %>%
+  
+  ggplot(aes(year, mean_fdp, col = factor(treated_d), group = treated_d)) +
+  
+  geom_line() +
+  
+  geom_point() +
+  
+  scale_x_continuous(breaks = sort(unique(nat_fdp_df$year))) + 
+  
+  labs(
+    title = "FDP PT National",
+    x = "Election Year",
+    y = "Avg FDP PPVS") +
+ 
+   theme_minimal()
+```
+
+```{r linke_natPTplot}
+### Die Linke Nat PT Plot
+linke_nat_plot <- nat_linke_df %>%
+  group_by(dist_n) %>%
+  mutate(treated_d = any(treated == 1)) %>% 
+  ungroup() %>%
+  group_by(year, treated_d) %>%
+  summarise(mean_left = mean(left), .groups = "drop") %>%
+  
+  ggplot(aes(year, mean_left, col = factor(treated_d), group = treated_d)) +
+  
+  geom_line() +
+  
+  geom_point() +
+  
+  scale_x_continuous(breaks = sort(unique(nat_linke_df$year))) + 
+  
+  labs(
+    title = "Die Linke PT National",
+    x = "Election Year",
+    y = "Avg Die Linke PPVS") +
+ 
+   theme_minimal()
+```
+
+```{r turnout_natPTplot}
+### Turnout Nat PT Plot 
+turnout_nat_plot <- nat_turnout_df %>%
+  group_by(dist_n) %>%
+  mutate(treated_d = any(treated == 1)) %>% 
+  ungroup() %>%
+  group_by(year, treated_d) %>%
+  summarise(mean_turnout = mean(turnout), .groups = "drop") %>%
+  
+  ggplot(aes(year, mean_turnout, col = factor(treated_d), group = treated_d)) +
+  
+  geom_line() +
+  
+  geom_point() +
+  
+  scale_x_continuous(breaks = sort(unique(nat_turnout_df$year))) + 
+  
+  labs(
+    title = "Turnout PT National",
+    x = "Election Year",
+    y = "Avg Turnout") +
+ 
+   theme_minimal()
+```
+
+```{r nat_patchplot, fig.width=16, fig.height=5}
+### All national pt plots 
+(afd_nat_plot | cdu_nat_plot | fdp_nat_plot)/(spd_nat_plot | green_nat_plot | linke_nat_plot | turnout_nat_plot) + plot_layout(guides = "collect")
+```
+
+#### European Elections
+
+##### Running Main DiD
+
+```{r euro_prep}
+### European level prep 
+euro_df <- clean_df %>% filter(election == "European") # first make new df 
+
+# AfD 
+euro_afd_df <- add_within(euro_df, "afd", elect = "euro")
+
+# SPD 
+euro_spd_df <- add_within(euro_df, "spd", elect = "euro")
+
+# CDU 
+euro_cdu_df <- add_within(euro_df, "cdu", elect = "euro")
+
+# Green Party 
+euro_green_df <- add_within(euro_df, "green", elect = "euro")
+
+# FDP 
+euro_fdp_df <- add_within(euro_df, "fdp", elect = "euro")
+
+# Die Linke 
+euro_linke_df <- add_within(euro_df, "left", elect = "euro")
+
+# Turnout 
+euro_turnout_df <- add_within(euro_df, "turnout", elect = "euro")
+
+# Treatment 
+euro_treat_df <- add_within(euro_df, "treated", elect = "euro")
+```
+
+```{r euro_model}
+### European level model creation 
+# AfD 
+euro_afd_twfe <- lm(euro_afd_within ~ 0 + treat_within, data = euro_afd_df)
+
+# SPD 
+euro_spd_twfe <- lm(euro_spd_within ~ 0 + treat_within, data = euro_spd_df)
+
+# CDU 
+euro_cdu_twfe <- lm(euro_cdu_within ~ 0 + treat_within, data = euro_cdu_df)
+
+# Green Party 
+euro_green_twfe <- lm(euro_green_within ~ 0 + treat_within, data = euro_green_df)
+
+# FDP 
+euro_fdp_twfe <- lm(euro_fdp_within ~ 0 + treat_within, data = euro_fdp_df)
+
+# Die Linke 
+euro_linke_twfe <- lm(euro_left_within ~ 0 + treat_within, data = euro_linke_df)
+
+# Turnout 
+euro_turnout_twfe <- lm(euro_turnout_within ~ 0 + treat_within, data = euro_turnout_df)
+```
+
+##### Euro Plot
+
+```{r europlot_prep}
+### Prepare for ggplot 
+euro_twfe_all_results <- data.frame(
+  Party = c("AfD", "CDU", "FDP", "Green Party", "SPD", "Die Linke", "Turnout"),
+
+  Estimate = c(
+    coef(euro_afd_twfe)[1],
+    coef(euro_cdu_twfe)[1],
+    coef(euro_fdp_twfe)[1], 
+    coef(euro_green_twfe)[1], 
+    coef(euro_spd_twfe)[1], 
+    coef(euro_linke_twfe)[1], 
+    coef(euro_turnout_twfe)[1]), 
+
+  ClusteredSE = c(
+    cluster_se(euro_afd_twfe, euro_df)[1],
+    cluster_se(euro_cdu_twfe, euro_df)[1], 
+    cluster_se(euro_fdp_twfe, euro_df)[1], 
+    cluster_se(euro_green_twfe, euro_df)[1], 
+    cluster_se(euro_spd_twfe, euro_df)[1], 
+    cluster_se(euro_linke_twfe, euro_df)[1], 
+    cluster_se(euro_turnout_twfe, euro_df)[1]) 
+)
+
+euro_twfe_all_results$Lower <- 
+  euro_twfe_all_results$Estimate - 1.96 * euro_twfe_all_results$ClusteredSE
+euro_twfe_all_results$Upper <- 
+  euro_twfe_all_results$Estimate + 1.96 * euro_twfe_all_results$ClusteredSE
+
+# Table for paper reference vals 
+euro_twfe_all_results$z <- euro_twfe_all_results$Estimate/euro_twfe_all_results$ClusteredSE
+euro_twfe_all_results$pval <- 2*pnorm(-abs(euro_twfe_all_results$z))
+euro_twfe_all_results$sig <- ifelse(euro_twfe_all_results$pval < 0.001, "***",  
+  ifelse(euro_twfe_all_results$pval < 0.01, "**",
+         ifelse(euro_twfe_all_results$pval < 0.05, "*", 
+                ifelse(euro_twfe_all_results$pval < 0.1, ".", ""))))
+
+knitr::kable(
+  euro_twfe_all_results, 
+  format = "latex",
+  digits = 2,
+  booktabs = FALSE,
+  caption = "DiD - European Only"
+)
+```
+
+```{r afd_euroPTplot}
+### AfD Euro PT Plot 
+afd_euro_plot <- euro_df %>%
+  group_by(dist_n) %>%
+  mutate(treated_d = any(treated == 1)) %>% 
+  ungroup() %>%
+  group_by(year, treated_d) %>%
+  summarise(mean_afd = mean(afd), .groups = "drop") %>%
+  
+  ggplot(aes(year, mean_afd, col = factor(treated_d), group = treated_d)) +
+  
+  geom_line() +
+  
+  geom_point() +
+  
+  scale_x_continuous(breaks = sort(unique(euro_df$year))) + 
+  
+  labs(
+    title = "AfD PT European",
+    x = "Election Year",
+    y = "Avg AfD PPVS") +
+ 
+   theme_minimal()
+```
+
+```{r spd_euroPTplot}
+### SPD Euro PT Plot 
+spd_euro_plot <- euro_spd_df %>%
+  group_by(dist_n) %>%
+  mutate(treated_d = any(treated == 1)) %>% 
+  ungroup() %>%
+  group_by(year, treated_d) %>%
+  summarise(mean_spd = mean(spd), .groups = "drop") %>%
+  
+  ggplot(aes(year, mean_spd, col = factor(treated_d), group = treated_d)) +
+  
+  geom_line() +
+  
+  geom_point() +
+  
+  scale_x_continuous(breaks = sort(unique(euro_spd_df$year))) + 
+  
+  labs(
+    title = "SPD PT European",
+    x = "Election Year",
+    y = "Avg SPD PPVS") +
+ 
+   theme_minimal()
+```
+
+```{r cdu_euroPTplot}
+### CDU Euro PT Plot 
+cdu_euro_plot <- euro_cdu_df %>%
+  group_by(dist_n) %>%
+  mutate(treated_d = any(treated == 1)) %>% 
+  ungroup() %>%
+  group_by(year, treated_d) %>%
+  summarise(mean_cdu = mean(cdu), .groups = "drop") %>%
+  
+  ggplot(aes(year, mean_cdu, col = factor(treated_d), group = treated_d)) +
+  
+  geom_line() +
+  
+  geom_point() +
+  
+  scale_x_continuous(breaks = sort(unique(euro_cdu_df$year))) + 
+  
+  labs(
+    title = "CDU PT European",
+    x = "Election Year",
+    y = "Avg CDU PPVS") +
+ 
+   theme_minimal()
+```
+
+```{r green_euroPTplot}
+### Green Party Euro PT Plot 
+green_euro_plot <- euro_green_df %>%
+  group_by(dist_n) %>%
+  mutate(treated_d = any(treated == 1)) %>% 
+  ungroup() %>%
+  group_by(year, treated_d) %>%
+  summarise(mean_green = mean(green), .groups = "drop") %>%
+  
+  ggplot(aes(year, mean_green, col = factor(treated_d), group = treated_d)) +
+  
+  geom_line() +
+  
+  geom_point() +
+  
+  scale_x_continuous(breaks = sort(unique(euro_green_df$year))) + 
+  
+  labs(
+    title = "Green PT European",
+    x = "Election Year",
+    y = "Avg Green Party PPVS") +
+ 
+   theme_minimal()
+```
+
+```{r fdp_euroPTplot}
+### FDP Euro PT Plot 
+fdp_euro_plot <- euro_fdp_df %>%
+  group_by(dist_n) %>%
+  mutate(treated_d = any(treated == 1)) %>% 
+  ungroup() %>%
+  group_by(year, treated_d) %>%
+  summarise(mean_fdp = mean(fdp), .groups = "drop") %>%
+  
+  ggplot(aes(year, mean_fdp, col = factor(treated_d), group = treated_d)) +
+  
+  geom_line() +
+  
+  geom_point() +
+  
+  scale_x_continuous(breaks = sort(unique(euro_fdp_df$year))) + 
+  
+  labs(
+    title = "FDP PT European",
+    x = "Election Year",
+    y = "Avg FDP PPVS") +
+ 
+   theme_minimal()
+```
+
+```{r linke_euroPTplot}
+### Die Linke Euro PT Plot 
+linke_euro_plot <- euro_linke_df %>%
+  group_by(dist_n) %>%
+  mutate(treated_d = any(treated == 1)) %>% 
+  ungroup() %>%
+  group_by(year, treated_d) %>%
+  summarise(mean_left = mean(left), .groups = "drop") %>%
+  
+  ggplot(aes(year, mean_left, col = factor(treated_d), group = treated_d)) +
+  
+  geom_line() +
+  
+  geom_point() +
+  
+  scale_x_continuous(breaks = sort(unique(euro_linke_df$year))) + 
+  
+  labs(
+    title = "Die Linke PT European",
+    x = "Election Year",
+    y = "Avg Die Linke PPVS") +
+ 
+   theme_minimal()
+```
+
+```{r turnout_euroPTplot}
+### Turnout Euro PT Plot 
+turnout_euro_plot <- euro_turnout_df %>%
+  group_by(dist_n) %>%
+  mutate(treated_d = any(treated == 1)) %>% 
+  ungroup() %>%
+  group_by(year, treated_d) %>%
+  summarise(mean_turnout = mean(turnout), .groups = "drop") %>%
+  
+  ggplot(aes(year, mean_turnout, col = factor(treated_d), group = treated_d)) +
+  
+  geom_line() +
+  
+  geom_point() +
+  
+  scale_x_continuous(breaks = sort(unique(euro_turnout_df$year))) + 
+  
+  labs(
+    title = "Turnout PT European",
+    x = "Election Year",
+    y = "Avg Turnout") +
+ 
+   theme_minimal()
+```
+
+```{r euro_patchplot, fig.width=16, fig.height=5}
+### All the euro pt plots 
+(afd_euro_plot | cdu_euro_plot | fdp_euro_plot)/(spd_euro_plot | green_euro_plot | linke_euro_plot | turnout_euro_plot) + plot_layout(guides = "collect")
+```
+
+```{r europlot, fig.width=16, fig.height=5}
+### Plot 
+ggplot(euro_twfe_all_results, aes(x = Estimate, y = Party)) +
+  geom_point() +
+  
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed") +
+  
+  geom_errorbar(
+    aes(xmin = Lower, xmax = Upper),
+    width = 0,
+    orientation = "y") +
+
+  geom_text(aes(label = round(Estimate, 2)), vjust = -1) + # figure out AfD - sign issue
+
+  labs(
+    title = "ATT Estimate for Each Party/Outcome",
+    subtitle = "European Elections Only", 
+    x = "TWFE ATT Estimate") +
+
+  scale_y_discrete(
+    limits = c(
+      "Turnout", "Die Linke", "SPD", "Green Party", "FDP", "CDU", "AfD")) +
+
+  theme_minimal() 
+```
+
+#### Local Elections
+
+##### Running Main DiD
+
+```{r local_prep}
+### Local level prep 
+local_df <- clean_df %>% filter(election == "Local") # first make new df 
+
+# AfD 
+local_afd_df <- subset(local_df, year != 2011)
+local_afd_df <- add_within(local_afd_df, "afd", elect = "local")
+
+# SPD 
+local_spd_df <- add_within(local_df, "spd", elect = "local")
+
+# CDU 
+local_cdu_df <- add_within(local_df, "cdu", elect = "local")
+
+# Green Party 
+local_green_df <- add_within(local_df, "green", elect = "local")
+
+# FDP 
+local_fdp_df <- add_within(local_df, "fdp", elect = "local")
+
+# Die Linke 
+local_linke_df <- add_within(local_df, "left", elect = "local")
+
+# Turnout 
+local_turnout_df <- add_within(local_df, "turnout", elect = "local")
+
+# Treatment 
+local_treat_df <- add_within(local_df, "treated", elect = "local")
+
+# Treatment - AfD 
+local_treat_afd_df <- add_within(local_afd_df, "treated", elect = "local")
+```
+
+```{r local_model}
+### Local level model creation 
+# AfD 
+local_afd_twfe <- lm(local_afd_within ~ 0 + treat_within, data = local_afd_df)
+
+# SPD 
+local_spd_twfe <- lm(local_spd_within ~ 0 + treat_within, data = local_spd_df)
+
+# CDU 
+local_cdu_twfe <- lm(local_cdu_within ~ 0 + treat_within, data = local_cdu_df)
+
+# Green Party 
+local_green_twfe <- lm(local_green_within ~ 0 + treat_within, data = local_green_df)
+
+# FDP 
+local_fdp_twfe <- lm(local_fdp_within ~ 0 + treat_within, data = local_fdp_df)
+
+# Die Linke 
+local_linke_twfe <- lm(local_left_within ~ 0 + treat_within, data = local_linke_df)
+
+# Turnout 
+local_turnout_twfe <- lm(local_turnout_within ~ 0 + treat_within, data = local_turnout_df)
+```
+
+##### Local Plot
+
+```{r localplot_prep}
+### Prepare for ggplot 
+local_twfe_all_results <- data.frame(
+  Party = c("AfD", "CDU", "FDP", "Green Party", "SPD", "Die Linke", "Turnout"),
+  
+  Estimate = c(
+    coef(local_afd_twfe)[1],
+    coef(local_cdu_twfe)[1],
+    coef(local_fdp_twfe)[1], 
+    coef(local_green_twfe)[1], 
+    coef(local_spd_twfe)[1], 
+    coef(local_linke_twfe)[1], 
+    coef(local_turnout_twfe)[1]), 
+  
+  ClusteredSE = c(
+    cluster_se(local_afd_twfe, local_df)[1],
+    cluster_se(local_cdu_twfe, local_df)[1], 
+    cluster_se(local_fdp_twfe, local_df)[1], 
+    cluster_se(local_green_twfe, local_df)[1], 
+    cluster_se(local_spd_twfe, local_df)[1], 
+    cluster_se(local_linke_twfe, local_df)[1], 
+    cluster_se(local_turnout_twfe, local_df)[1]) 
+)
+
+local_twfe_all_results$Lower <- 
+  local_twfe_all_results$Estimate - 1.96 * local_twfe_all_results$ClusteredSE
+local_twfe_all_results$Upper <- 
+  local_twfe_all_results$Estimate + 1.96 * local_twfe_all_results$ClusteredSE
+
+# Table for paper reference vals 
+local_twfe_all_results$z <- local_twfe_all_results$Estimate/local_twfe_all_results$ClusteredSE
+local_twfe_all_results$pval <- 2*pnorm(-abs(local_twfe_all_results$z))
+local_twfe_all_results$sig <- ifelse(local_twfe_all_results$pval < 0.001, "***",  
+                                    ifelse(local_twfe_all_results$pval < 0.01, "**",
+                                           ifelse(local_twfe_all_results$pval < 0.05, "*", 
+                                                  ifelse(local_twfe_all_results$pval < 0.1, ".", ""))))
+
+knitr::kable(
+  local_twfe_all_results, 
+  format = "latex",
+  digits = 2,
+  booktabs = FALSE,
+  caption = "DiD - Local Only"
+)
+```
+
+```{r afd_localPTplot}
+### AfD Local PT Plot 
+afd_local_plot <- local_afd_df %>%
+  group_by(dist_n) %>%
+  mutate(treated_d = any(treated == 1)) %>% 
+  ungroup() %>%
+  group_by(year, treated_d) %>%
+  summarise(mean_afd = mean(afd), .groups = "drop") %>%
+  
+  ggplot(aes(year, mean_afd, col = factor(treated_d), group = treated_d)) +
+  
+  geom_line() +
+  
+  geom_point() +
+  
+  scale_x_continuous(breaks = sort(unique(local_afd_df$year))) + 
+  
+  labs(
+    title = "AfD PT Local",
+    x = "Election Year",
+    y = "Avg AfD PPVS") +
+  
+  theme_minimal()
+```
+
+```{r spd_localPTplot}
+### SPD Local PT Plot 
+spd_local_plot <- local_df %>%
+  group_by(dist_n) %>%
+  mutate(treated_d = any(treated == 1)) %>% 
+  ungroup() %>%
+  group_by(year, treated_d) %>%
+  summarise(mean_spd = mean(spd), .groups = "drop") %>%
+  
+  ggplot(aes(year, mean_spd, col = factor(treated_d), group = treated_d)) +
+  
+  geom_line() +
+  
+  geom_point() +
+  
+  scale_x_continuous(breaks = sort(unique(local_df$year))) + 
+  
+  labs(
+    title = "SPD PT Local",
+    x = "Election Year",
+    y = "Avg SPD PPVS") +
+  
+  theme_minimal()
+```
+
+```{r cdu_localPTplot}
+### CDU Local PT Plot 
+cdu_local_plot <- local_df %>%
+  group_by(dist_n) %>%
+  mutate(treated_d = any(treated == 1)) %>% 
+  ungroup() %>%
+  group_by(year, treated_d) %>%
+  summarise(mean_cdu = mean(cdu), .groups = "drop") %>%
+  
+  ggplot(aes(year, mean_cdu, col = factor(treated_d), group = treated_d)) +
+  
+  geom_line() +
+  
+  geom_point() +
+  
+  scale_x_continuous(breaks = sort(unique(local_df$year))) + 
+  
+  labs(
+    title = "CDU PT Local",
+    x = "Election Year",
+    y = "Avg CDU PPVS") +
+  
+  theme_minimal()
+```
+
+```{r green_localPTplot}
+### Green Party Local PT Plot 
+green_local_plot <- local_df %>%
+  group_by(dist_n) %>%
+  mutate(treated_d = any(treated == 1)) %>% 
+  ungroup() %>%
+  group_by(year, treated_d) %>%
+  summarise(mean_green = mean(green), .groups = "drop") %>%
+  
+  ggplot(aes(year, mean_green, col = factor(treated_d), group = treated_d)) +
+  
+  geom_line() +
+  
+  geom_point() +
+  
+  scale_x_continuous(breaks = sort(unique(local_df$year))) + 
+  
+  labs(
+    title = "Green Party PT Local",
+    x = "Election Year",
+    y = "Avg Green Party PPVS") +
+  
+  theme_minimal()
+```
+
+```{r fdp_localPTplot}
+### FDP Local PT Plot 
+fdp_local_plot <- local_df %>%
+  group_by(dist_n) %>%
+  mutate(treated_d = any(treated == 1)) %>% 
+  ungroup() %>%
+  group_by(year, treated_d) %>%
+  summarise(mean_fdp = mean(fdp), .groups = "drop") %>%
+  
+  ggplot(aes(year, mean_fdp, col = factor(treated_d), group = treated_d)) +
+  
+  geom_line() +
+  
+  geom_point() +
+  
+  scale_x_continuous(breaks = sort(unique(local_df$year))) + 
+  
+  labs(
+    title = "FDP PT Local",
+    x = "Election Year",
+    y = "Avg FDP PPVS") +
+  
+  theme_minimal()
+```
+
+```{r linke_localPTplot}
+### Die Linke Local PT Plot 
+linke_local_plot <- local_df %>%
+  group_by(dist_n) %>%
+  mutate(treated_d = any(treated == 1)) %>% 
+  ungroup() %>%
+  group_by(year, treated_d) %>%
+  summarise(mean_left = mean(left), .groups = "drop") %>%
+  
+  ggplot(aes(year, mean_left, col = factor(treated_d), group = treated_d)) +
+  
+  geom_line() +
+  
+  geom_point() +
+  
+  scale_x_continuous(breaks = sort(unique(local_df$year))) + 
+  
+  labs(
+    title = "Die Linke PT Local",
+    x = "Election Year",
+    y = "Avg Die Linke PPVS") +
+  
+  theme_minimal()
+```
+
+```{r turnout}
+### Turnout Local PT Plot 
+turnout_local_plot <- local_df %>%
+  group_by(dist_n) %>%
+  mutate(treated_d = any(treated == 1)) %>% 
+  ungroup() %>%
+  group_by(year, treated_d) %>%
+  summarise(mean_turnout = mean(turnout), .groups = "drop") %>%
+  
+  ggplot(aes(year, mean_turnout, col = factor(treated_d), group = treated_d)) +
+  
+  geom_line() +
+  
+  geom_point() +
+  
+  scale_x_continuous(breaks = sort(unique(local_df$year))) + 
+  
+  labs(
+    title = "Turnout PT Local",
+    x = "Election Year",
+    y = "Avg Turnout PPVS") +
+  
+  theme_minimal()
+```
+
+```{r local_patchplot, fig.width=16, fig.height=5}
+### All local pt plots 
+(afd_local_plot | cdu_local_plot | fdp_local_plot)/(spd_local_plot | green_local_plot | linke_local_plot | turnout_local_plot) + plot_layout(guides = "collect")
+```
+
+```{r localplot, fig.width=16, fig.height=5}
+### Plot 
+ggplot(local_twfe_all_results, aes(x = Estimate, y = Party)) +
+  geom_point() +
+  
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed") +
+  
+  geom_errorbar(
+    aes(xmin = Lower, xmax = Upper),
+    width = 0,
+    orientation = "y") +
+  
+  geom_text(aes(label = round(Estimate, 2)), vjust = -1) + # figure out AfD - sign issue
+  
+  labs(
+    title = "ATT Estimate for Each Party/Outcome",
+    subtitle = "Local Elections Only", 
+    x = "TWFE ATT Estimate") +
+  
+  scale_y_discrete(
+    limits = c(
+      "Turnout", "Die Linke", "SPD", "Green Party", "FDP", "CDU", "AfD")) +
+  
+  theme_minimal() 
+```
+
+### Treatment Variable Verification: antisemkm
+
+```{r kmtreat}
+### Same process as in 'Preparing TWFE Means', but new treatment 
+clean_df$kmtreat <- clean_df$antisemkm * clean_df$post
+kmtreat_df <- add_within(clean_df, c("kmtreat", "spd", "cdu", "green", "fdp", "left", "turnout")) # check match clean_df 
+
+afd_df$kmtreat <- afd_df$antisemkm * afd_df$post
+kmtreat_afd_df <- add_within(afd_df, "kmtreat")
+
+# AfD 
+afd_twfe_km <- lm(afd_within ~ 0 + all_kmtreat_within, data = kmtreat_afd_df)
+km_afdcoeffs_cl <- cluster_se(afd_twfe_km, kmtreat_afd_df)[1] # + est, like as_dist probably 
+
+# SPD 
+spd_twfe_km <- lm(spd_within ~ 0 + all_kmtreat_within, data = kmtreat_df)
+km_spdcoeffs_cl <- cluster_se(spd_twfe_km, kmtreat_df)
+
+# CDU 
+cdu_twfe_km <- lm(cdu_within ~ 0 + all_kmtreat_within, data = kmtreat_df)
+km_cducoeffs_cl <- cluster_se(cdu_twfe_km, kmtreat_df)
+
+# Green Party 
+green_twfe_km <- lm(green_within ~ 0 + all_kmtreat_within, data = kmtreat_df)
+km_greencoeffs_cl <- cluster_se(green_twfe_km, kmtreat_df)
+
+# FDP 
+fdp_twfe_km <- lm(fdp_within ~ 0 + all_kmtreat_within, data = kmtreat_df)
+km_fdpcoeffs_cl <- cluster_se(fdp_twfe_km, kmtreat_df)
+
+# Die Linke 
+linke_twfe_km <- lm(linke_within ~ 0 + all_kmtreat_within, data = kmtreat_df)
+km_linkecoeffs_cl <- cluster_se(linke_twfe_km, kmtreat_df)
+
+# Turnout 
+turnout_twfe_km <- lm(turnout_within ~ 0 + all_kmtreat_within, data = kmtreat_df)
+km_turnoutcoeffs_cl <- cluster_se(turnout_twfe_km, kmtreat_df)
+```
+
+```{r kmtreatplot_prep}
+### Prepare for ggplot 
+km_twfe_all_results <- data.frame(
+  Party = c("AfD", "CDU", "FDP", "Green Party", "SPD", "Die Linke", "Turnout"),
+
+  Estimate = c(
+    coef(afd_twfe_km)[1],
+    coef(cdu_twfe_km)[1],
+    coef(fdp_twfe_km)[1],
+    coef(green_twfe_km)[1],
+    coef(spd_twfe_km)[1],
+    coef(linke_twfe_km)[1], 
+    coef(turnout_twfe_km)[1]),
+
+  ClusteredSE = c(
+    cluster_se(afd_twfe_km, kmtreat_afd_df)[1], 
+    cluster_se(cdu_twfe_km, kmtreat_df)[1], 
+    cluster_se(fdp_twfe_km, kmtreat_df)[1], 
+    cluster_se(green_twfe_km, kmtreat_df)[1], 
+    cluster_se(spd_twfe_km, kmtreat_df)[1], 
+    cluster_se(linke_twfe_km, kmtreat_df)[1], 
+    cluster_se(turnout_twfe_km, kmtreat_df)[1]) 
+)
+
+km_twfe_all_results$Lower <- 
+  km_twfe_all_results$Estimate - 1.96 * km_twfe_all_results$ClusteredSE
+km_twfe_all_results$Upper <- 
+  km_twfe_all_results$Estimate + 1.96 * km_twfe_all_results$ClusteredSE
+
+# Table for paper reference vals 
+km_twfe_all_results$z <- km_twfe_all_results$Estimate/km_twfe_all_results$ClusteredSE
+km_twfe_all_results$pval <- 2*pnorm(-abs(km_twfe_all_results$z))
+km_twfe_all_results$sig <- ifelse(km_twfe_all_results$pval < 0.001, "***",
+  ifelse(km_twfe_all_results$pval < 0.01, "**",
+         ifelse(km_twfe_all_results$pval < 0.05, "*", 
+                ifelse(km_twfe_all_results$pval < 0.1, ".", ""))))
+
+knitr::kable(
+  km_twfe_all_results, 
+  format = "latex",
+  digits = 2,
+  booktabs = FALSE,
+  caption = "DiD - antisem km version"
+)
+```
+
+```{r kmtreatplot, fig.width=16, fig.height=5}
+### Plot 
+ggplot(km_twfe_all_results, aes(x = Estimate, y = Party)) +
+  geom_point() +
+  
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed") +
+  
+  geom_errorbar(
+    aes(xmin = Lower, xmax = Upper),
+    width = 0,
+    orientation = "y") +
+
+  geom_text(aes(label = round(Estimate, 2)), vjust = -1) + 
+
+  labs(
+    title = "ATT for Each Party/Outcome",
+    subtitle = "treatment is antisem_km", 
+    x = "TWFE ATT Estimate") +
+
+  scale_y_discrete(
+    limits = c(
+      "Turnout", "Die Linke", "SPD", "Green Party", "FDP", "CDU", "AfD")) +
+
+  theme_minimal() 
+```
+
+### "Valid Inference" Paper — Conditional Extrapolation
+
+Per TA Jonas on 12/03, the best way to go about this is the following:
+
+1.  Pick p and then m
+2.  Calculate the estimated Spre
+3.  Test: compare the estimated Spre with m
+4.  If extrapolation is permitted, then construct confidence intervals
+
+#### 1) Picking p and m
+
+I talk more about this in my report, but basically I let p be different for the AfD since it was was founded during the observation period, so it should be allowed to have more 'anomalous' years (p = 1, simple average of all pre-treatment period results) than other parties since its support levels weren't as solidified (this doesn't matter for the local-level test since there's only 2 pre-treatment periods). I also let p = 1 for turnout, since as an outcome it makes sense for its distribution of deviations to be a bit less straight-forward, ex: in 2021, voter turnout was very complicated which eventually led to both the state and local election results being completely invalidated. For all other outcomes, I am a little stricter on deviations from the trends, letting p = 3. I feel like this maybe strikes a nice balance: not just a simple average, but also not infinity since electoral behavior is dynamic, and the influence of changing party vote thresholds and formation of splinter parties shouldn't be ignored in favor of the worst possible violation.
+
+In the case of m, AT FIRST I used the 0.5 value I talk about in section 3.2 of my report, but this barely let any outcome through, so seemed impractical; it also ignores nonrecency. So then I looked up the Pedersen index (controversial!) for Germany, and it was 8.3. Still, all the Spre values were lower than 8.3: none were higher than 2. But then I thought why did I do that? That's not really relevant here: I'm looking at Spre, not the change in vote shares election to election. So then I used the scaling method used in the "Valid Inference" paper for the 3 Vietnam outcomes, except instead of looking at 1/2 the range, I look at 1/50 the range. Why? This lets 4 outcomes through and not the 3 others, for each election type. But idk if the outcomes that are allowed to extrapolate are the 'right' ones... Also I've ruined this application because I've changed m after seeing Spre...
+
+#### 2) Calculating Estimated Spre
+
+##### Prep
+
+```{r vi_prep}
+### Prep 
+# Separate treated districts from control districts 
+treatment_group <- clean_df %>%
+  group_by(dist_n) %>%
+  summarise(treated_d = any(treated == 1), .groups = "drop")
+
+# Separate elections by level 
+local_vi_df <- clean_df %>%
+  filter(election == "Local") %>%
+  left_join(treatment_group, by = "dist_n")
+
+euro_vi_df <- clean_df %>%
+  filter(election == "European") %>%
+  left_join(treatment_group, by = "dist_n") 
+
+nat_vi_df <- clean_df %>%
+  filter(election == "National") %>%
+  left_join(treatment_group, by = "dist_n")
+```
+
+##### Local Elections
+
+```{r local_itervi}
+### First get the iterative violations 
+# Need the means for each party/outcome in each year 
+local_vi_means <- local_vi_df %>%
+  pivot_longer(
+    cols = c(cdu, fdp, green, spd, left, turnout),
+    names_to = "party",
+    values_to = "pp") %>%
+  group_by(party, treated_d, year) %>%
+  summarise(mean_pp = mean(pp), .groups = "drop") %>%
+  pivot_wider(names_from = year, values_from = mean_pp)
+
+# Then get the difference between them (iterative violations)
+local_vi_iv <- local_vi_means %>%
+  mutate(
+    iv_2011_2016 = `2016` - `2011`,
+    iv_2016_2021 = `2021` - `2016`) %>%
+  pivot_wider(
+    names_from = treated_d,
+    values_from = c(iv_2011_2016, iv_2016_2021),
+    names_glue = "{.value}_{treated_d}") # maybe change to match AfD style? 
+
+local_vi_iv <- local_vi_iv %>%
+  mutate(
+    r_2016 = iv_2011_2016_TRUE - iv_2011_2016_FALSE,
+    r_2021 = iv_2016_2021_TRUE - iv_2016_2021_FALSE)
+
+# Repeat for AfD 
+local_vi_afd_df <- local_vi_df %>%
+  filter(year != 2011)
+
+local_vi_afd_means <- local_vi_afd_df %>%
+  group_by(treated_d, year) %>%
+  summarise(mean_afd = mean(afd), .groups = "drop") %>%
+  pivot_wider(names_from = year, values_from = mean_afd)
+
+local_vi_afd_iv <- local_vi_afd_means %>%
+  mutate(iv_2016_2021 = `2021` - `2016`)
+
+local_vi_afd_r_est <- local_vi_afd_iv$iv_2016_2021[
+  local_vi_afd_iv$treated_d == TRUE] -
+  local_vi_afd_iv$iv_2016_2021[
+    local_vi_afd_iv$treated_d == FALSE]
+```
+
+```{r local_spre}
+### Estimate local Spre 
+# For the 6 main outcomes 
+local_spre <- local_vi_iv %>%
+  mutate(
+    p = case_when(party == "turnout" ~ 1, TRUE ~ 3), 
+    spre = case_when(
+      p == 1 ~ (abs(r_2016) + abs(r_2021))/2, 
+      p == 3 ~ ((abs(r_2016)^3 + abs(r_2021)^3)/2)^(1/3))) %>%
+  select(party, p, spre)
+
+# For the AfD, the estimated spre = abs(local_vi_afd_iv), 
+# since there's only 2 pre-treatment years 
+local_afd_spre = abs(local_vi_afd_r_est) 
+```
+
+##### National Elections
+
+```{r nat_intervi}
+### First get the iterative violations 
+# Need the means for each party/outcome in each year 
+nat_vi_means <- nat_vi_df %>%
+  pivot_longer(
+    cols = c(afd, cdu, fdp, green, spd, left, turnout),
+    names_to = "party",
+    values_to = "pp") %>%
+  group_by(party, treated_d, year) %>%
+  summarise(mean_pp = mean(pp), .groups = "drop") %>%
+  pivot_wider(names_from = year, values_from = mean_pp)
+
+# Then get the difference between them (iterative violations)
+nat_vi_iv <- nat_vi_means %>%
+  mutate(
+    iv_2013_2017 = `2017` - `2013`,
+    iv_2017_2021 = `2021` - `2017`) %>%
+  pivot_wider(
+    names_from = treated_d,
+    values_from = c(iv_2013_2017, iv_2017_2021),
+    names_glue = "{.value}_{treated_d}") # maybe change to match AfD style? 
+
+nat_vi_iv <- nat_vi_iv %>%
+  mutate(
+    r_2017 = iv_2013_2017_TRUE - iv_2013_2017_FALSE,
+    r_2021 = iv_2017_2021_TRUE - iv_2017_2021_FALSE)
+```
+
+```{r nat_spre}
+### For all 7 outcomes 
+nat_spre <- nat_vi_iv %>%
+  mutate(
+    p = case_when(party %in% c("afd", "turnout") ~ 1, TRUE ~ 3), 
+    spre = case_when(
+      p == 1 ~ (abs(r_2017) + abs(r_2021))/2,  
+      p == 3 ~ ((abs(r_2017)^3 + abs(r_2021)^3)/2)^(1/3))) %>%
+  select(party, p, spre)
+```
+
+##### European Elections
+
+```{r euro_itervi}
+### First get the iterative violations 
+# Need the means for each party/outcome in each year 
+euro_vi_means <- euro_vi_df %>%
+  pivot_longer(
+    cols = c(afd, cdu, fdp, green, spd, left, turnout),
+    names_to = "party",
+    values_to = "pp") %>%
+  group_by(party, treated_d, year) %>%
+  summarise(mean_pp = mean(pp), .groups = "drop") %>%
+  pivot_wider(names_from = year, values_from = mean_pp)
+
+# Then get the difference between them (iterative violations)
+euro_vi_iv <- euro_vi_means %>%
+  mutate(iv_2014_2019 = `2019` - `2014`) %>%
+  pivot_wider(
+    names_from = treated_d,
+    values_from = iv_2014_2019,
+    names_glue = "iv_{treated_d}")
+
+euro_vi_iv <- euro_vi_iv %>%
+  mutate(r_2019 = iv_TRUE - iv_FALSE)
+```
+
+```{r euro_spre}
+### For all 7 outcomes 
+euro_spre <- euro_vi_iv %>%
+  mutate(p = case_when(party %in% c("afd", "turnout") ~ 1, TRUE ~ 3),
+    spre = abs(r_2019)) %>%
+  select(party, p, spre)
+```
+
+#### 3) Test: is spre \<= m?
+
+##### Halfbaked thoughts
+
+Since m = 0.5 seemed too asperous, I try scaling à la the Vietnam paper outcomes, except instead of 1/2\*the range of each pre-treatment outcome, I try 1/50, since the ranges were pretty large (see the metadata spreadsheet).
+
+```{r vi_m}
+### Getting m for each election level 
+## Local 
+# Local - not AfD 
+local_m <- local_vi_df %>% 
+  pivot_longer(
+    cols = c(afd, cdu, fdp, green, spd, left, turnout),
+    names_to = "party",
+    values_to = "pp") %>%
+  filter(!(party == "afd")) %>%
+  group_by(party) %>%
+  summarise(
+    m = (max(pp) - min(pp))/50,
+    .groups = "drop")
+
+# Local - AfD 
+local_afd_m <- local_vi_df %>%
+  filter(year %in% c(2016, 2021)) %>%
+  summarise(m = (max(afd) - min(afd))/50)
+local_afd_m
+
+## National 
+nat_m <- nat_vi_df %>%
+  pivot_longer(
+    cols = c(afd, cdu, fdp, green, spd, left, turnout),
+    names_to = "party",
+    values_to = "pp") %>%
+  group_by(party) %>%
+  summarise(
+    m = (max(pp) - min(pp))/50,
+    .groups = "drop")
+
+## European 
+euro_m <- euro_vi_df %>%
+  pivot_longer(
+    cols = c(afd, cdu, fdp, green, spd, left, turnout),
+    names_to = "party",
+    values_to = "pp") %>%
+  group_by(party) %>%
+  summarise(
+    m = (max(pp) - min(pp))/50,
+    .groups = "drop")
+```
+
+Okay so that allows more outcomes to extrapolate, but are they the 'right' ones? Who can say. Here are the outcomes that can go forward:
+
++-----------------+--------------------+--------------------+
+| Local Elections | National Elections | European Elections |
++=================+====================+====================+
+| - AfD           | - CDU              | - CDU              |
+|                 |                    |                    |
+| - CDU           | - Green Party      | - FDP              |
+|                 |                    |                    |
+| - Green Party   | - SPD              | - Green Party      |
+|                 |                    |                    |
+| - Turnout       | - Turnout          | - SPD              |
++-----------------+--------------------+--------------------+
+
+Some thoughts (mainly for me so I can come to this later):
+
+- CDU and Green Party are the only outcomes to pass the test for every election type
+
+- Turnout and SPD each pass twice
+
+- FDP and AfD each pass once
+
+- The only outcome to never pass a test is Die Linke...
+
+#### 4) Confidence Intervals
+
+In his 12/10 office hours, TA Jonas said that to get the estimated covariance matrix, I could use bootstrapping, so that's what I do. There is probably a more efficient way to do all of this than copying/pasting/adjusting everything, but this was what felt most intuitive to me.
+
+##### Local Elections
+
+AfD:
+
+```{r afd_vici_1}
+### Prepare data for sigmahat  
+# Just have to recreate everything atp 
+local_afd_vi_df <- local_vi_df %>%
+  pivot_wider(
+    id_cols = c(dist_n, treated_d),
+    names_from = year,
+    values_from = afd,
+    names_prefix = "year_") 
+
+afd_vi_loc_treated <- local_afd_vi_df$treated_d
+afd_vi_loc_change1 <- local_afd_vi_df$year_2021 - local_afd_vi_df$year_2016
+afd_vi_loc_change2 <- local_afd_vi_df$year_2023 - local_afd_vi_df$year_2021
+
+afd_vi_loc_n <- nrow(local_afd_vi_df)
+afd_vi_loc_treat <- which(afd_vi_loc_treated)
+afd_vi_loc_cont <- which(!afd_vi_loc_treated)
+
+afd_r2021 <- mean(afd_vi_loc_change1[afd_vi_loc_treated]) -
+  mean(afd_vi_loc_change1[!afd_vi_loc_treated])
+afd_loc_did <- mean(afd_vi_loc_change2[afd_vi_loc_treated]) -
+  mean(afd_vi_loc_change2[!afd_vi_loc_treated])
+
+afd_loc_spre <- abs(afd_r2021) # since only 2 pre, as before 
+```
+
+```{r afd_vici_2}
+### Bootstrap the Rhats and the DiD estimand 
+set.seed(1)
+num_bootstrap <- 1000 # min (n, 1000), like the hws (?) 
+
+afd_loc_boot_ests <- matrix(NA, nrow = num_bootstrap, ncol = 2)
+colnames(afd_loc_boot_ests) <- c("r2021", "DiD")
+
+for (i in seq_len(num_bootstrap)) {
+  boot_treat <- sample(afd_vi_loc_treat, length(afd_vi_loc_treat), replace = TRUE)
+  boot_cont <- sample(afd_vi_loc_cont, length(afd_vi_loc_cont), replace = TRUE)
+  
+  afd_loc_boot_ests[i, ] <- c(
+    mean(afd_vi_loc_change1[boot_treat]) - mean(afd_vi_loc_change1[boot_cont]),
+    mean(afd_vi_loc_change2[boot_treat]) - mean(afd_vi_loc_change2[boot_cont])
+  )
+}
+```
+
+```{r afd_vici_3}
+### Get the critval via monte carlo sims 
+afd_loc_sigma <- afd_vi_loc_n * cov(afd_loc_boot_ests)
+
+set.seed(1)
+afd_loc_z <- matrix(rnorm(10000 * 2), nrow = 10000) %*% chol(afd_loc_sigma) # same 10k as vi paper 
+
+# Kappa is 1 since there's only 1 post-treatment election, p = 1 
+afd_loc_psi <- abs(afd_loc_z[, "DiD"]) + abs(afd_loc_z[, "r2021"])
+
+afd_loc_critval <- unname(quantile(afd_loc_psi, 1 - 0.05)) # alpha = 0.05 
+```
+
+```{r afd_vici_4}
+### And lastly the actual confidence interval 
+local_afd_CI <- c(
+  lower = afd_loc_did - (afd_loc_spre + afd_loc_critval/sqrt(afd_vi_loc_n)),
+  upper = afd_loc_did + (afd_loc_spre + afd_loc_critval/sqrt(afd_vi_loc_n)))
+
+local_afd_CI
+```
+
+CDU:
+
+```{r cdu_loc_vici_1}
+### Prepare data for sigmahat 
+local_cdu_vi_df <- local_vi_df %>%
+  pivot_wider(
+    id_cols = c(dist_n, treated_d),
+    names_from = year,
+    values_from = cdu,
+    names_prefix = "year_") 
+
+cdu_vi_loc_treated <- local_cdu_vi_df$treated_d
+cdu_vi_loc_change1 <- local_cdu_vi_df$year_2016 - local_cdu_vi_df$year_2011
+cdu_vi_loc_change2 <- local_cdu_vi_df$year_2021 - local_cdu_vi_df$year_2016
+cdu_vi_loc_change3 <- local_cdu_vi_df$year_2023 - local_cdu_vi_df$year_2021
+
+cdu_vi_loc_n <- nrow(local_cdu_vi_df)
+cdu_vi_loc_treat <- which(cdu_vi_loc_treated)
+cdu_vi_loc_cont <- which(!cdu_vi_loc_treated)
+
+cdu_r2016 <- mean(cdu_vi_loc_change1[cdu_vi_loc_treated]) -
+  mean(cdu_vi_loc_change1[!cdu_vi_loc_treated])
+cdu_r2021 <- mean(cdu_vi_loc_change2[cdu_vi_loc_treated]) -
+  mean(cdu_vi_loc_change2[!cdu_vi_loc_treated])
+cdu_loc_did <- mean(cdu_vi_loc_change3[cdu_vi_loc_treated]) -
+  mean(cdu_vi_loc_change3[!cdu_vi_loc_treated])
+
+cdu_loc_spre <- ((abs(cdu_r2016)^3 + abs(cdu_r2021)^3)/2)^(1/3)
+```
+
+```{r cdu_loc_vici_2}
+### Bootstrap the Rhats and the DiD estimand 
+set.seed(1)
+
+cdu_loc_boot_ests <- matrix(NA, nrow = num_bootstrap, ncol = 3)
+colnames(cdu_loc_boot_ests) <- c("r2016", "r2021", "DiD")
+
+for (i in seq_len(num_bootstrap)) {
+  boot_treat <- sample(cdu_vi_loc_treat, length(cdu_vi_loc_treat), replace = TRUE)
+  boot_cont <- sample(cdu_vi_loc_cont, length(cdu_vi_loc_cont), replace = TRUE)
+  
+  cdu_loc_boot_ests[i, ] <- c(
+    mean(cdu_vi_loc_change1[boot_treat]) - mean(cdu_vi_loc_change1[boot_cont]),
+    mean(cdu_vi_loc_change2[boot_treat]) - mean(cdu_vi_loc_change2[boot_cont]),
+    mean(cdu_vi_loc_change3[boot_treat]) - mean(cdu_vi_loc_change3[boot_cont])
+  )
+}
+```
+
+```{r cdu_loc_vici_3}
+### Get the critval via monte carlo sims 
+cdu_loc_sigma <- cdu_vi_loc_n * cov(cdu_loc_boot_ests)
+
+set.seed(1)
+cdu_loc_z <- matrix(rnorm(10000 * 3), nrow = 10000) %*% chol(cdu_loc_sigma) # same 10k as vi paper 
+
+# Kappa is 1 since there's only 1 post-treatment election, p = 3 
+cdu_loc_psi <- abs(cdu_loc_z[, "DiD"]) +  
+  ((abs(cdu_loc_z[, "r2016"])^3 + abs(cdu_loc_z[, "r2021"])^3)/2)^(1/3)
+
+cdu_loc_critval <- unname(quantile(cdu_loc_psi, 1 - 0.05)) # alpha = 0.05 
+```
+
+```{r cdu_loc_vici_4}
+### And lastly the actual confidence interval 
+local_cdu_CI <- c(
+  lower = cdu_loc_did - (cdu_loc_spre + cdu_loc_critval/sqrt(cdu_vi_loc_n)),
+  upper = cdu_loc_did + (cdu_loc_spre + cdu_loc_critval/sqrt(cdu_vi_loc_n)))
+
+local_cdu_CI
+```
+
+Green Party:
+
+```{r green_loc_vici_1}
+### Prepare data for sigmahat 
+local_green_vi_df <- local_vi_df %>%
+  pivot_wider(
+    id_cols = c(dist_n, treated_d),
+    names_from = year,
+    values_from = green,
+    names_prefix = "year_")  
+
+green_vi_loc_treated <- local_green_vi_df$treated_d
+green_vi_loc_change1 <- local_green_vi_df$year_2016 - local_green_vi_df$year_2011
+green_vi_loc_change2 <- local_green_vi_df$year_2021 - local_green_vi_df$year_2016
+green_vi_loc_change3 <- local_green_vi_df$year_2023 - local_green_vi_df$year_2021
+
+green_vi_loc_n <- nrow(local_green_vi_df)
+green_vi_loc_treat <- which(green_vi_loc_treated)
+green_vi_loc_cont <- which(!green_vi_loc_treated)
+
+green_r2016 <- mean(green_vi_loc_change1[green_vi_loc_treated]) -
+  mean(green_vi_loc_change1[!green_vi_loc_treated])
+green_r2021 <- mean(green_vi_loc_change2[green_vi_loc_treated]) -
+  mean(green_vi_loc_change2[!green_vi_loc_treated])
+green_loc_did <- mean(green_vi_loc_change3[green_vi_loc_treated]) -
+  mean(green_vi_loc_change3[!green_vi_loc_treated])
+
+green_loc_spre <- ((abs(green_r2016)^3 + abs(green_r2021)^3)/2)^(1/3)
+```
+
+```{r green_loc_vici_2}
+### Bootstrap the Rhats and the DiD estimand 
+set.seed(1)
+
+green_loc_boot_ests <- matrix(NA, nrow = num_bootstrap, ncol = 3)
+colnames(green_loc_boot_ests) <- c("r2016", "r2021", "DiD")
+
+for (i in seq_len(num_bootstrap)) {
+  boot_treat <- sample(green_vi_loc_treat, length(green_vi_loc_treat), replace = TRUE)
+  boot_cont <- sample(green_vi_loc_cont, length(green_vi_loc_cont), replace = TRUE)
+  
+  green_loc_boot_ests[i, ] <- c(
+    mean(green_vi_loc_change1[boot_treat]) - mean(green_vi_loc_change1[boot_cont]),
+    mean(green_vi_loc_change2[boot_treat]) - mean(green_vi_loc_change2[boot_cont]),
+    mean(green_vi_loc_change3[boot_treat]) - mean(green_vi_loc_change3[boot_cont])
+  )
+}
+```
+
+```{r green_loc_vici_3}
+### Get the critval via monte carlo sims 
+green_loc_sigma <- green_vi_loc_n * cov(green_loc_boot_ests)
+
+set.seed(1)
+green_loc_z <- matrix(rnorm(10000 * 3), nrow = 10000) %*% chol(green_loc_sigma) # same 10k as vi paper 
+
+# Kappa is 1 since there's only 1 post-treatment election, p = 3 
+green_loc_psi <- abs(green_loc_z[, "DiD"]) +  
+  ((abs(green_loc_z[, "r2016"])^3 + abs(green_loc_z[, "r2021"])^3)/2)^(1/3)
+
+green_loc_critval <- unname(quantile(green_loc_psi, 1 - 0.05)) # alpha = 0.05 
+```
+
+```{r green_loc_vici_4}
+### And lastly the actual confidence interval 
+local_green_CI <- c(
+  lower = green_loc_did - (green_loc_spre + green_loc_critval/sqrt(green_vi_loc_n)),
+  upper = green_loc_did + (green_loc_spre + green_loc_critval/sqrt(green_vi_loc_n)))
+
+local_green_CI
+```
+
+Turnout:
+
+```{r turnout_loc_vici_1}
+### Prepare data for sigmahat 
+local_turnout_vi_df <- local_vi_df %>%
+  pivot_wider(
+    id_cols = c(dist_n, treated_d),
+    names_from = year,
+    values_from = turnout,
+    names_prefix = "year_") 
+
+turnout_vi_loc_treated <- local_turnout_vi_df$treated_d
+turnout_vi_loc_change1 <- local_turnout_vi_df$year_2016 - local_turnout_vi_df$year_2011
+turnout_vi_loc_change2 <- local_turnout_vi_df$year_2021 - local_turnout_vi_df$year_2016
+turnout_vi_loc_change3 <- local_turnout_vi_df$year_2023 - local_turnout_vi_df$year_2021
+
+turnout_vi_loc_n <- nrow(local_turnout_vi_df)
+turnout_vi_loc_treat <- which(turnout_vi_loc_treated)
+turnout_vi_loc_cont <- which(!turnout_vi_loc_treated)
+
+turnout_r2016 <- mean(turnout_vi_loc_change1[turnout_vi_loc_treated]) -
+  mean(turnout_vi_loc_change1[!turnout_vi_loc_treated])
+turnout_r2021 <- mean(turnout_vi_loc_change2[turnout_vi_loc_treated]) -
+  mean(turnout_vi_loc_change2[!turnout_vi_loc_treated])
+turnout_loc_did <- mean(turnout_vi_loc_change3[turnout_vi_loc_treated]) -
+  mean(turnout_vi_loc_change3[!turnout_vi_loc_treated])
+
+turnout_loc_spre <- ((abs(turnout_r2016)^1 + abs(turnout_r2021)^1)/2)^(1/1) # p = 1
+```
+
+```{r turnout_loc_vici_2}
+### Bootstrap the Rhats and the DiD estimand 
+set.seed(1)
+
+turnout_loc_boot_ests <- matrix(NA, nrow = num_bootstrap, ncol = 3)
+colnames(turnout_loc_boot_ests) <- c("r2016", "r2021", "DiD")
+
+for (i in seq_len(num_bootstrap)) {
+  boot_treat <- sample(turnout_vi_loc_treat, length(turnout_vi_loc_treat), replace = TRUE)
+  boot_cont <- sample(turnout_vi_loc_cont, length(turnout_vi_loc_cont), replace = TRUE)
+  
+  turnout_loc_boot_ests[i, ] <- c(
+    mean(turnout_vi_loc_change1[boot_treat]) - mean(turnout_vi_loc_change1[boot_cont]),
+    mean(turnout_vi_loc_change2[boot_treat]) - mean(turnout_vi_loc_change2[boot_cont]),
+    mean(turnout_vi_loc_change3[boot_treat]) - mean(turnout_vi_loc_change3[boot_cont])
+  )
+}
+```
+
+```{r turnout_loc_vici_3}
+### Get the critval via monte carlo sims 
+turnout_loc_sigma <- turnout_vi_loc_n * cov(turnout_loc_boot_ests)
+
+set.seed(1)
+turnout_loc_z <- matrix(rnorm(10000 * 3), nrow = 10000) %*% chol(turnout_loc_sigma) # same 10k as vi paper 
+
+# Kappa is 1 since there's only 1 post-treatment election, p = 1 
+turnout_loc_psi <- abs(turnout_loc_z[, "DiD"]) +  
+  ((abs(turnout_loc_z[, "r2016"])^1 + abs(turnout_loc_z[, "r2021"])^1)/2)^(1/1)
+
+turnout_loc_critval <- unname(quantile(turnout_loc_psi, 1 - 0.05)) # alpha = 0.05
+```
+
+```{r turnout_loc_vici_4}
+### And lastly the actual confidence interval 
+local_turnout_CI <- c(
+  lower = turnout_loc_did - (turnout_loc_spre + turnout_loc_critval/sqrt(turnout_vi_loc_n)),
+  upper = turnout_loc_did + (turnout_loc_spre + turnout_loc_critval/sqrt(turnout_vi_loc_n)))
+
+local_turnout_CI
+```
+
+##### National Elections
+
+CDU:
+
+```{r cdu_nat_vici_1}
+### Prepare data for sigmahat 
+nat_cdu_vi_df <- nat_vi_df %>%
+  pivot_wider(
+    id_cols = c(dist_n, treated_d),
+    names_from = year,
+    values_from = cdu,
+    names_prefix = "year_")  
+
+cdu_vi_nat_treated <- nat_cdu_vi_df$treated_d
+cdu_vi_nat_change1 <- nat_cdu_vi_df$year_2017 - nat_cdu_vi_df$year_2013
+cdu_vi_nat_change2 <- nat_cdu_vi_df$year_2021 - nat_cdu_vi_df$year_2017
+cdu_vi_nat_change3 <- nat_cdu_vi_df$year_2025 - nat_cdu_vi_df$year_2021
+
+cdu_vi_nat_n <- nrow(nat_cdu_vi_df)
+cdu_vi_nat_treat <- which(cdu_vi_nat_treated)
+cdu_vi_nat_cont <- which(!cdu_vi_nat_treated)
+
+cdu_r2017 <- mean(cdu_vi_nat_change1[cdu_vi_nat_treated]) -
+  mean(cdu_vi_nat_change1[!cdu_vi_nat_treated])
+cdu_r2021 <- mean(cdu_vi_nat_change2[cdu_vi_nat_treated]) -
+  mean(cdu_vi_nat_change2[!cdu_vi_nat_treated])
+cdu_nat_did <- mean(cdu_vi_nat_change3[cdu_vi_nat_treated]) -
+  mean(cdu_vi_nat_change3[!cdu_vi_nat_treated])
+
+cdu_nat_spre <- ((abs(cdu_r2017)^3 + abs(cdu_r2021)^3)/2)^(1/3)
+```
+
+```{r cdu_nat_vici_2}
+### Bootstrap the Rhats and the DiD estimand 
+set.seed(1)
+
+cdu_nat_boot_ests <- matrix(NA, nrow = num_bootstrap, ncol = 3)
+colnames(cdu_nat_boot_ests) <- c("r2017", "r2021", "DiD")
+
+for (i in seq_len(num_bootstrap)) {
+  boot_treat <- sample(cdu_vi_nat_treat, length(cdu_vi_nat_treat), replace = TRUE)
+  boot_cont <- sample(cdu_vi_nat_cont, length(cdu_vi_nat_cont), replace = TRUE)
+  
+  cdu_nat_boot_ests[i, ] <- c(
+    mean(cdu_vi_nat_change1[boot_treat]) - mean(cdu_vi_nat_change1[boot_cont]),
+    mean(cdu_vi_nat_change2[boot_treat]) - mean(cdu_vi_nat_change2[boot_cont]),
+    mean(cdu_vi_nat_change3[boot_treat]) - mean(cdu_vi_nat_change3[boot_cont])
+  )
+}
+```
+
+```{r cdu_nat_vici_3}
+### Get the critval via monte carlo sims 
+cdu_nat_sigma <- cdu_vi_nat_n * cov(cdu_nat_boot_ests)
+
+set.seed(1)
+cdu_nat_z <- matrix(rnorm(10000 * 3), nrow = 10000) %*% chol(cdu_nat_sigma) # same 10k as vi paper 
+
+# Kappa is 1 since there's only 1 post-treatment election, p = 3 
+cdu_nat_psi <- abs(cdu_nat_z[, "DiD"]) +  
+  ((abs(cdu_nat_z[, "r2017"])^3 + abs(cdu_nat_z[, "r2021"])^3)/2)^(1/3)
+
+cdu_nat_critval <- unname(quantile(cdu_nat_psi, 1 - 0.05)) # alpha = 0.05 
+```
+
+```{r cdu_nat_vici_4}
+### And lastly the actual confidence interval 
+nat_cdu_CI <- c(
+  lower = cdu_nat_did - (cdu_nat_spre + cdu_nat_critval/sqrt(cdu_vi_nat_n)),
+  upper = cdu_nat_did + (cdu_nat_spre + cdu_nat_critval/sqrt(cdu_vi_nat_n)))
+
+nat_cdu_CI
+```
+
+Green Party:
+
+```{r green_nat_vici_1}
+### Prepare data for sigmahat 
+nat_green_vi_df <- nat_vi_df %>%
+  pivot_wider(
+    id_cols = c(dist_n, treated_d),
+    names_from = year,
+    values_from = green,
+    names_prefix = "year_") 
+
+green_vi_nat_treated <- nat_green_vi_df$treated_d
+green_vi_nat_change1 <- nat_green_vi_df$year_2017 - nat_green_vi_df$year_2013
+green_vi_nat_change2 <- nat_green_vi_df$year_2021 - nat_green_vi_df$year_2017
+green_vi_nat_change3 <- nat_green_vi_df$year_2025 - nat_green_vi_df$year_2021
+
+green_vi_nat_n <- nrow(nat_green_vi_df)
+green_vi_nat_treat <- which(green_vi_nat_treated)
+green_vi_nat_cont <- which(!green_vi_nat_treated)
+
+green_r2017 <- mean(green_vi_nat_change1[green_vi_nat_treated]) -
+  mean(green_vi_nat_change1[!green_vi_nat_treated])
+green_r2021 <- mean(green_vi_nat_change2[green_vi_nat_treated]) -
+  mean(green_vi_nat_change2[!green_vi_nat_treated])
+green_nat_did <- mean(green_vi_nat_change3[green_vi_nat_treated]) -
+  mean(green_vi_nat_change3[!green_vi_nat_treated])
+
+green_nat_spre <- ((abs(green_r2017)^3 + abs(green_r2021)^3)/2)^(1/3)
+```
+
+```{r green_nat_vici_2}
+### Bootstrap the Rhats and the DiD estimand 
+set.seed(1)
+
+green_nat_boot_ests <- matrix(NA, nrow = num_bootstrap, ncol = 3)
+colnames(green_nat_boot_ests) <- c("r2017", "r2021", "DiD")
+
+for (i in seq_len(num_bootstrap)) {
+  boot_treat <- sample(green_vi_nat_treat, length(green_vi_nat_treat), replace = TRUE)
+  boot_cont <- sample(green_vi_nat_cont, length(green_vi_nat_cont), replace = TRUE)
+  
+  green_nat_boot_ests[i, ] <- c(
+    mean(green_vi_nat_change1[boot_treat]) - mean(green_vi_nat_change1[boot_cont]),
+    mean(green_vi_nat_change2[boot_treat]) - mean(green_vi_nat_change2[boot_cont]),
+    mean(green_vi_nat_change3[boot_treat]) - mean(green_vi_nat_change3[boot_cont])
+  )
+}
+```
+
+```{r green_nat_vici_3}
+### Get the critval via monte carlo sims 
+green_nat_sigma <- green_vi_nat_n * cov(green_nat_boot_ests)
+
+set.seed(1)
+green_nat_z <- matrix(rnorm(10000 * 3), nrow = 10000) %*% chol(green_nat_sigma) # same 10k as vi paper 
+
+# Kappa is 1 since there's only 1 post-treatment election, p = 3 
+green_nat_psi <- abs(green_nat_z[, "DiD"]) +  
+  ((abs(green_nat_z[, "r2017"])^3 + abs(green_nat_z[, "r2021"])^3)/2)^(1/3)
+
+green_nat_critval <- unname(quantile(green_nat_psi, 1 - 0.05)) # alpha = 0.05 
+```
+
+```{r green_nat_vici_4}
+### And lastly the actual confidence interval 
+nat_green_CI <- c(
+  lower = green_nat_did - (green_nat_spre + green_nat_critval/sqrt(green_vi_nat_n)),
+  upper = green_nat_did + (green_nat_spre + green_nat_critval/sqrt(green_vi_nat_n)))
+
+nat_green_CI
+```
+
+SPD:
+
+```{r spd_nat_vici_1}
+### Prepare data for sigmahat 
+nat_spd_vi_df <- nat_vi_df %>%
+  pivot_wider(
+    id_cols = c(dist_n, treated_d),
+    names_from = year,
+    values_from = spd,
+    names_prefix = "year_") 
+
+spd_vi_nat_treated <- nat_spd_vi_df$treated_d
+spd_vi_nat_change1 <- nat_spd_vi_df$year_2017 - nat_spd_vi_df$year_2013
+spd_vi_nat_change2 <- nat_spd_vi_df$year_2021 - nat_spd_vi_df$year_2017
+spd_vi_nat_change3 <- nat_spd_vi_df$year_2025 - nat_spd_vi_df$year_2021
+
+spd_vi_nat_n <- nrow(nat_spd_vi_df)
+spd_vi_nat_treat <- which(spd_vi_nat_treated)
+spd_vi_nat_cont <- which(!spd_vi_nat_treated)
+
+spd_r2017 <- mean(spd_vi_nat_change1[spd_vi_nat_treated]) -
+  mean(spd_vi_nat_change1[!spd_vi_nat_treated])
+spd_r2021 <- mean(spd_vi_nat_change2[spd_vi_nat_treated]) -
+  mean(spd_vi_nat_change2[!spd_vi_nat_treated])
+spd_nat_did <- mean(spd_vi_nat_change3[spd_vi_nat_treated]) -
+  mean(spd_vi_nat_change3[!spd_vi_nat_treated])
+
+spd_nat_spre <- ((abs(spd_r2017)^3 + abs(spd_r2021)^3)/2)^(1/3)
+```
+
+```{r spd_nat_vici_2}
+### Bootstrap the Rhats and the DiD estimand 
+set.seed(1)
+
+spd_nat_boot_ests <- matrix(NA, nrow = num_bootstrap, ncol = 3)
+colnames(spd_nat_boot_ests) <- c("r2017", "r2021", "DiD")
+
+for (i in seq_len(num_bootstrap)) {
+  boot_treat <- sample(spd_vi_nat_treat, length(spd_vi_nat_treat), replace = TRUE)
+  boot_cont <- sample(spd_vi_nat_cont, length(spd_vi_nat_cont), replace = TRUE)
+  
+  spd_nat_boot_ests[i, ] <- c(
+    mean(spd_vi_nat_change1[boot_treat]) - mean(spd_vi_nat_change1[boot_cont]),
+    mean(spd_vi_nat_change2[boot_treat]) - mean(spd_vi_nat_change2[boot_cont]),
+    mean(spd_vi_nat_change3[boot_treat]) - mean(spd_vi_nat_change3[boot_cont])
+  )
+}
+```
+
+```{r spd_nat_vici_3}
+### Get the critval via monte carlo sims 
+spd_nat_sigma <- spd_vi_nat_n * cov(spd_nat_boot_ests)
+
+set.seed(1)
+spd_nat_z <- matrix(rnorm(10000 * 3), nrow = 10000) %*% chol(spd_nat_sigma) # same 10k as vi paper 
+
+# Kappa is 1 since there's only 1 post-treatment election, p = 3 
+spd_nat_psi <- abs(spd_nat_z[, "DiD"]) +  
+  ((abs(spd_nat_z[, "r2017"])^3 + abs(spd_nat_z[, "r2021"])^3)/2)^(1/3)
+
+spd_nat_critval <- unname(quantile(spd_nat_psi, 1 - 0.05)) # alpha = 0.05 
+```
+
+```{r spd_nat_vici_4}
+### And lastly the actual confidence interval 
+nat_spd_CI <- c(
+  lower = spd_nat_did - (spd_nat_spre + spd_nat_critval/sqrt(spd_vi_nat_n)),
+  upper = spd_nat_did + (spd_nat_spre + spd_nat_critval/sqrt(spd_vi_nat_n)))
+
+nat_spd_CI
+```
+
+Turnout:
+
+```{r turnout_nat_vici_1}
+### Prepare data for sigmahat 
+nat_turnout_vi_df <- nat_vi_df %>%
+  pivot_wider(
+    id_cols = c(dist_n, treated_d),
+    names_from = year,
+    values_from = turnout,
+    names_prefix = "year_") 
+
+turnout_vi_nat_treated <- nat_turnout_vi_df$treated_d
+turnout_vi_nat_change1 <- nat_turnout_vi_df$year_2017 - nat_turnout_vi_df$year_2013
+turnout_vi_nat_change2 <- nat_turnout_vi_df$year_2021 - nat_turnout_vi_df$year_2017
+turnout_vi_nat_change3 <- nat_turnout_vi_df$year_2025 - nat_turnout_vi_df$year_2021
+
+turnout_vi_nat_n <- nrow(nat_turnout_vi_df)
+turnout_vi_nat_treat <- which(turnout_vi_nat_treated)
+turnout_vi_nat_cont <- which(!turnout_vi_nat_treated)
+
+turnout_r2017 <- mean(turnout_vi_nat_change1[turnout_vi_nat_treated]) -
+  mean(turnout_vi_nat_change1[!turnout_vi_nat_treated])
+turnout_r2021 <- mean(turnout_vi_nat_change2[turnout_vi_nat_treated]) -
+  mean(turnout_vi_nat_change2[!turnout_vi_nat_treated])
+turnout_nat_did <- mean(turnout_vi_nat_change3[turnout_vi_nat_treated]) -
+  mean(turnout_vi_nat_change3[!turnout_vi_nat_treated])
+
+turnout_nat_spre <- ((abs(turnout_r2017)^3 + abs(turnout_r2021)^3)/2)^(1/3)
+```
+
+```{r turnout_nat_vici_2}
+### Bootstrap the Rhats and the DiD estimand 
+set.seed(1)
+
+turnout_nat_boot_ests <- matrix(NA, nrow = num_bootstrap, ncol = 3)
+colnames(turnout_nat_boot_ests) <- c("r2017", "r2021", "DiD")
+
+for (i in seq_len(num_bootstrap)) {
+  boot_treat <- sample(turnout_vi_nat_treat, length(turnout_vi_nat_treat), replace = TRUE)
+  boot_cont <- sample(turnout_vi_nat_cont, length(turnout_vi_nat_cont), replace = TRUE)
+  
+  turnout_nat_boot_ests[i, ] <- c(
+    mean(turnout_vi_nat_change1[boot_treat]) - mean(turnout_vi_nat_change1[boot_cont]),
+    mean(turnout_vi_nat_change2[boot_treat]) - mean(turnout_vi_nat_change2[boot_cont]),
+    mean(turnout_vi_nat_change3[boot_treat]) - mean(turnout_vi_nat_change3[boot_cont])
+  )
+}
+```
+
+```{r turnout_nat_vici_3}
+### Get the critval via monte carlo sims 
+turnout_nat_sigma <- turnout_vi_nat_n * cov(turnout_nat_boot_ests)
+
+set.seed(1)
+turnout_nat_z <- matrix(rnorm(10000 * 3), nrow = 10000) %*% chol(turnout_nat_sigma) # same 10k as vi paper 
+
+# Kappa is 1 since there's only 1 post-treatment election, p = 1 
+turnout_nat_psi <- abs(turnout_nat_z[, "DiD"]) +  
+  ((abs(turnout_nat_z[, "r2017"])^1 + abs(turnout_nat_z[, "r2021"])^1)/2)^(1/1)
+
+turnout_nat_critval <- unname(quantile(turnout_nat_psi, 1 - 0.05)) # alpha = 0.05
+```
+
+```{r turnout_nat_vici_4}
+### And lastly the actual confidence interval 
+nat_turnout_CI <- c(
+  lower = turnout_nat_did - (turnout_nat_spre + turnout_nat_critval/sqrt(turnout_vi_nat_n)),
+  upper = turnout_nat_did + (turnout_nat_spre + turnout_nat_critval/sqrt(turnout_vi_nat_n)))
+
+nat_turnout_CI
+```
+
+##### European Elections
+
+CDU:
+
+```{r cdu_euro_vici_1}
+### Prepare data for sigmahat 
+euro_cdu_vi_df <- euro_vi_df %>%
+  pivot_wider(
+    id_cols = c(dist_n, treated_d),
+    names_from = year,
+    values_from = cdu,
+    names_prefix = "year_") 
+
+cdu_vi_euro_treated <- euro_cdu_vi_df$treated_d
+cdu_vi_euro_change1 <- euro_cdu_vi_df$year_2019 - euro_cdu_vi_df$year_2014
+cdu_vi_euro_change2 <- euro_cdu_vi_df$year_2024 - euro_cdu_vi_df$year_2019
+
+cdu_vi_euro_n <- nrow(euro_cdu_vi_df)
+cdu_vi_euro_treat <- which(cdu_vi_euro_treated)
+cdu_vi_euro_cont <- which(!cdu_vi_euro_treated)
+
+cdu_r2019 <- mean(cdu_vi_euro_change1[cdu_vi_euro_treated]) -
+  mean(cdu_vi_euro_change1[!cdu_vi_euro_treated])
+cdu_euro_did <- mean(cdu_vi_euro_change2[cdu_vi_euro_treated]) -
+  mean(cdu_vi_euro_change2[!cdu_vi_euro_treated])
+
+cdu_euro_spre <- abs(cdu_r2019) # only 2 pre-treat years 
+```
+
+```{r cdu_euro_vici_2}
+### Bootstrap the Rhats and the DiD estimand 
+set.seed(1)
+
+cdu_euro_boot_ests <- matrix(NA, nrow = num_bootstrap, ncol = 2)
+colnames(cdu_euro_boot_ests) <- c("r2019", "DiD")
+
+for (i in seq_len(num_bootstrap)) {
+  boot_treat <- sample(cdu_vi_euro_treat, length(cdu_vi_euro_treat), replace = TRUE)
+  boot_cont <- sample(cdu_vi_euro_cont, length(cdu_vi_euro_cont), replace = TRUE)
+  
+  cdu_euro_boot_ests[i, ] <- c(
+    mean(cdu_vi_euro_change1[boot_treat]) - mean(cdu_vi_euro_change1[boot_cont]),
+    mean(cdu_vi_euro_change2[boot_treat]) - mean(cdu_vi_euro_change2[boot_cont])
+  )
+}
+```
+
+```{r cdu_euro_vici_3}
+### Get the critval via monte carlo sims 
+cdu_euro_sigma <- cdu_vi_euro_n * cov(cdu_euro_boot_ests)
+
+set.seed(1)
+cdu_euro_z <- matrix(rnorm(10000 * 2), nrow = 10000) %*% chol(cdu_euro_sigma) # same 10k as vi paper 
+
+# Kappa is 1 since there's only 1 post-treatment election, p = 3 but this doesn't 
+# really matter since there's only 1 pre-treat period 
+cdu_euro_psi <- abs(cdu_euro_z[, "DiD"]) + (abs(cdu_euro_z[, "r2019"]))
+
+cdu_euro_critval <- unname(quantile(cdu_euro_psi, 1 - 0.05)) # alpha = 0.05 
+```
+
+```{r cdu_euro_vici_4}
+### And lastly the actual confidence interval 
+euro_cdu_CI <- c(
+  lower = cdu_euro_did - (cdu_euro_spre + cdu_euro_critval/sqrt(cdu_vi_euro_n)),
+  upper = cdu_euro_did + (cdu_euro_spre + cdu_euro_critval/sqrt(cdu_vi_euro_n)))
+
+euro_cdu_CI
+```
+
+FDP:
+
+```{r fdp_euro_vici_1}
+### Prepare data for sigmahat 
+euro_fdp_vi_df <- euro_vi_df %>%
+  pivot_wider(
+    id_cols = c(dist_n, treated_d),
+    names_from = year,
+    values_from = fdp,
+    names_prefix = "year_") 
+
+fdp_vi_euro_treated <- euro_fdp_vi_df$treated_d
+fdp_vi_euro_change1 <- euro_fdp_vi_df$year_2019 - euro_fdp_vi_df$year_2014
+fdp_vi_euro_change2 <- euro_fdp_vi_df$year_2024 - euro_fdp_vi_df$year_2019
+
+fdp_vi_euro_n <- nrow(euro_fdp_vi_df)
+fdp_vi_euro_treat <- which(fdp_vi_euro_treated)
+fdp_vi_euro_cont <- which(!fdp_vi_euro_treated)
+
+fdp_r2019 <- mean(fdp_vi_euro_change1[fdp_vi_euro_treated]) -
+  mean(fdp_vi_euro_change1[!fdp_vi_euro_treated])
+fdp_euro_did <- mean(fdp_vi_euro_change2[fdp_vi_euro_treated]) -
+  mean(fdp_vi_euro_change2[!fdp_vi_euro_treated])
+
+fdp_euro_spre <- abs(fdp_r2019) # only 2 pre-treat years 
+```
+
+```{r fdp_euro_vici_2}
+### Bootstrap the Rhats and the DiD estimand 
+set.seed(1)
+
+fdp_euro_boot_ests <- matrix(NA, nrow = num_bootstrap, ncol = 2)
+colnames(fdp_euro_boot_ests) <- c("r2019", "DiD")
+
+for (i in seq_len(num_bootstrap)) {
+  boot_treat <- sample(fdp_vi_euro_treat, length(fdp_vi_euro_treat), replace = TRUE)
+  boot_cont <- sample(fdp_vi_euro_cont, length(fdp_vi_euro_cont), replace = TRUE)
+  
+  fdp_euro_boot_ests[i, ] <- c(
+    mean(fdp_vi_euro_change1[boot_treat]) - mean(fdp_vi_euro_change1[boot_cont]),
+    mean(fdp_vi_euro_change2[boot_treat]) - mean(fdp_vi_euro_change2[boot_cont])
+  )
+}
+```
+
+```{r fdp_euro_vici_3}
+### Get the critval via monte carlo sims 
+fdp_euro_sigma <- fdp_vi_euro_n * cov(fdp_euro_boot_ests)
+
+set.seed(1)
+fdp_euro_z <- matrix(rnorm(10000 * 2), nrow = 10000) %*% chol(fdp_euro_sigma) # same 10k as vi paper 
+
+# Kappa is 1 since there's only 1 post-treatment election, p = 3 but this doesn't 
+# really matter since there's only 1 pre-treat period 
+fdp_euro_psi <- abs(fdp_euro_z[, "DiD"]) + (abs(fdp_euro_z[, "r2019"]))
+
+fdp_euro_critval <- unname(quantile(fdp_euro_psi, 1 - 0.05)) # alpha = 0.05 
+```
+
+```{r fdp_euro_vici_4}
+### And lastly the actual confidence interval 
+euro_fdp_CI <- c(
+  lower = fdp_euro_did - (fdp_euro_spre + fdp_euro_critval/sqrt(fdp_vi_euro_n)),
+  upper = fdp_euro_did + (fdp_euro_spre + fdp_euro_critval/sqrt(fdp_vi_euro_n)))
+
+euro_fdp_CI
+```
+
+Green Party:
+
+```{r green_euro_vici_1}
+### Prepare data for sigmahat 
+euro_green_vi_df <- euro_vi_df %>%
+  pivot_wider(
+    id_cols = c(dist_n, treated_d),
+    names_from = year,
+    values_from = green,
+    names_prefix = "year_") 
+
+green_vi_euro_treated <- euro_green_vi_df$treated_d
+green_vi_euro_change1 <- euro_green_vi_df$year_2019 - euro_green_vi_df$year_2014
+green_vi_euro_change2 <- euro_green_vi_df$year_2024 - euro_green_vi_df$year_2019
+
+green_vi_euro_n <- nrow(euro_green_vi_df)
+green_vi_euro_treat <- which(green_vi_euro_treated)
+green_vi_euro_cont <- which(!green_vi_euro_treated)
+
+green_r2019 <- mean(green_vi_euro_change1[green_vi_euro_treated]) -
+  mean(green_vi_euro_change1[!green_vi_euro_treated])
+green_euro_did <- mean(green_vi_euro_change2[green_vi_euro_treated]) -
+  mean(green_vi_euro_change2[!green_vi_euro_treated])
+
+green_euro_spre <- abs(green_r2019) # only 2 pre-treat years 
+```
+
+```{r green_euro_vici_2}
+### Bootstrap the Rhats and the DiD estimand 
+set.seed(1)
+
+green_euro_boot_ests <- matrix(NA, nrow = num_bootstrap, ncol = 2)
+colnames(green_euro_boot_ests) <- c("r2019", "DiD")
+
+for (i in seq_len(num_bootstrap)) {
+  boot_treat <- sample(green_vi_euro_treat, length(green_vi_euro_treat), replace = TRUE)
+  boot_cont <- sample(green_vi_euro_cont, length(green_vi_euro_cont), replace = TRUE)
+  
+  green_euro_boot_ests[i, ] <- c(
+    mean(green_vi_euro_change1[boot_treat]) - mean(green_vi_euro_change1[boot_cont]),
+    mean(green_vi_euro_change2[boot_treat]) - mean(green_vi_euro_change2[boot_cont])
+  )
+}
+```
+
+```{r green_euro_vici_3}
+### Get the critval via monte carlo sims 
+green_euro_sigma <- green_vi_euro_n * cov(green_euro_boot_ests)
+
+set.seed(1)
+green_euro_z <- matrix(rnorm(10000 * 2), nrow = 10000) %*% chol(green_euro_sigma) # same 10k as vi paper 
+
+# Kappa is 1 since there's only 1 post-treatment election, p = 3 but this doesn't 
+# really matter since there's only 1 pre-treat period 
+green_euro_psi <- abs(green_euro_z[, "DiD"]) + (abs(green_euro_z[, "r2019"]))
+
+green_euro_critval <- unname(quantile(green_euro_psi, 1 - 0.05)) # alpha = 0.05 
+```
+
+```{r green_euro_vici_4}
+### And lastly the actual confidence interval 
+euro_green_CI <- c(
+  lower = green_euro_did - (green_euro_spre + green_euro_critval/sqrt(green_vi_euro_n)),
+  upper = green_euro_did + (green_euro_spre + green_euro_critval/sqrt(green_vi_euro_n)))
+
+euro_green_CI
+```
+
+SPD:
+
+```{r spd_euro_vici_1}
+### Prepare data for sigmahat 
+euro_spd_vi_df <- euro_vi_df %>%
+  pivot_wider(
+    id_cols = c(dist_n, treated_d),
+    names_from = year,
+    values_from = spd,
+    names_prefix = "year_")  
+
+spd_vi_euro_treated <- euro_spd_vi_df$treated_d
+spd_vi_euro_change1 <- euro_spd_vi_df$year_2019 - euro_spd_vi_df$year_2014
+spd_vi_euro_change2 <- euro_spd_vi_df$year_2024 - euro_spd_vi_df$year_2019
+
+spd_vi_euro_n <- nrow(euro_spd_vi_df)
+spd_vi_euro_treat <- which(spd_vi_euro_treated)
+spd_vi_euro_cont <- which(!spd_vi_euro_treated)
+
+spd_r2019 <- mean(spd_vi_euro_change1[spd_vi_euro_treated]) -
+  mean(spd_vi_euro_change1[!spd_vi_euro_treated])
+spd_euro_did <- mean(spd_vi_euro_change2[spd_vi_euro_treated]) -
+  mean(spd_vi_euro_change2[!spd_vi_euro_treated])
+
+spd_euro_spre <- abs(spd_r2019) # only 2 pre-treat years 
+```
+
+```{r spd_euro_vici_2}
+### Bootstrap the Rhats and the DiD estimand 
+set.seed(1)
+
+spd_euro_boot_ests <- matrix(NA, nrow = num_bootstrap, ncol = 2)
+colnames(spd_euro_boot_ests) <- c("r2019", "DiD")
+
+for (i in seq_len(num_bootstrap)) {
+  boot_treat <- sample(spd_vi_euro_treat, length(spd_vi_euro_treat), replace = TRUE)
+  boot_cont <- sample(spd_vi_euro_cont, length(spd_vi_euro_cont), replace = TRUE)
+  
+  spd_euro_boot_ests[i, ] <- c(
+    mean(spd_vi_euro_change1[boot_treat]) - mean(spd_vi_euro_change1[boot_cont]),
+    mean(spd_vi_euro_change2[boot_treat]) - mean(spd_vi_euro_change2[boot_cont])
+  )
+}
+```
+
+```{r spd_euro_vici_3}
+### Get the critval via monte carlo sims 
+spd_euro_sigma <- spd_vi_euro_n * cov(spd_euro_boot_ests)
+
+set.seed(1)
+spd_euro_z <- matrix(rnorm(10000 * 2), nrow = 10000) %*% chol(spd_euro_sigma) # same 10k as vi paper 
+
+# Kappa is 1 since there's only 1 post-treatment election, p = 3 but this doesn't 
+# really matter since there's only 1 pre-treat period 
+spd_euro_psi <- abs(spd_euro_z[, "DiD"]) + (abs(spd_euro_z[, "r2019"]))
+
+spd_euro_critval <- unname(quantile(spd_euro_psi, 1 - 0.05)) # alpha = 0.05 
+```
+
+```{r spd_euro_vici_4}
+### And lastly the actual confidence interval 
+euro_spd_CI <- c(
+  lower = spd_euro_did - (spd_euro_spre + spd_euro_critval/sqrt(spd_vi_euro_n)),
+  upper = spd_euro_did + (spd_euro_spre + spd_euro_critval/sqrt(spd_vi_euro_n)))
+
+euro_spd_CI
+```
+
+All of these CIs contain 0, but I will still plot.
+
+```{r vi_plotprep}
+### Consolidate for plotting 
+# Local elections 
+vi_plot_data <- data.frame(
+  election = "Local",
+  outcome = "CDU",
+  estimate = unname(cdu_loc_did),
+  lower = unname(local_cdu_CI["lower"]),
+  upper = unname(local_cdu_CI["upper"]))
+
+vi_plot_data <- rbind(vi_plot_data, data.frame(
+  election = "Local",
+  outcome = "AfD",
+  estimate = unname(afd_loc_did),
+  lower = unname(local_afd_CI["lower"]),
+  upper = unname(local_afd_CI["upper"])))
+
+vi_plot_data <- rbind(vi_plot_data, data.frame(
+  election = "Local",
+  outcome = "Turnout",
+  estimate = unname(turnout_loc_did),
+  lower = unname(local_turnout_CI["lower"]),
+  upper = unname(local_turnout_CI["upper"])))
+
+vi_plot_data <- rbind(vi_plot_data, data.frame(
+  election = "Local",
+  outcome = "Green Party",
+  estimate = unname(green_loc_did),
+  lower = unname(local_green_CI["lower"]),
+  upper = unname(local_green_CI["upper"])))
+
+# National elections 
+vi_plot_data <- rbind(vi_plot_data, data.frame(
+  election = "National",
+  outcome = "CDU",
+  estimate = unname(cdu_nat_did),
+  lower = unname(nat_cdu_CI["lower"]),
+  upper = unname(nat_cdu_CI["upper"])))
+
+vi_plot_data <- rbind(vi_plot_data, data.frame(
+  election = "National",
+  outcome = "Green Party",
+  estimate = unname(green_nat_did),
+  lower = unname(nat_green_CI["lower"]),
+  upper = unname(nat_green_CI["upper"])))
+
+vi_plot_data <- rbind(vi_plot_data, data.frame(
+  election = "National",
+  outcome = "Turnout",
+  estimate = unname(turnout_nat_did),
+  lower = unname(nat_turnout_CI["lower"]),
+  upper = unname(nat_turnout_CI["upper"])))
+
+vi_plot_data <- rbind(vi_plot_data, data.frame(
+  election = "National",
+  outcome = "SPD",
+  estimate = unname(spd_nat_did),
+  lower = unname(nat_spd_CI["lower"]),
+  upper = unname(nat_spd_CI["upper"])))
+
+# European elections 
+vi_plot_data <- rbind(vi_plot_data, data.frame(
+  election = "European",
+  outcome = "CDU",
+  estimate = unname(cdu_euro_did),
+  lower = unname(euro_cdu_CI["lower"]),
+  upper = unname(euro_cdu_CI["upper"])))
+
+vi_plot_data <- rbind(vi_plot_data, data.frame(
+  election = "European",
+  outcome = "Green Party",
+  estimate = unname(green_euro_did),
+  lower = unname(euro_green_CI["lower"]),
+  upper = unname(euro_green_CI["upper"])))
+
+vi_plot_data <- rbind(vi_plot_data, data.frame(
+  election = "European",
+  outcome = "FDP",
+  estimate = unname(fdp_euro_did),
+  lower = unname(euro_fdp_CI["lower"]),
+  upper = unname(euro_fdp_CI["upper"])))
+
+vi_plot_data <- rbind(vi_plot_data, data.frame(
+  election = "European",
+  outcome = "SPD",
+  estimate = unname(spd_euro_did),
+  lower = unname(euro_spd_CI["lower"]),
+  upper = unname(euro_spd_CI["upper"])))
+```
+
+```{r vi_plot, fig.width=16, fig.height=5}
+### Facet plot 
+ggplot(vi_plot_data, aes(x = estimate, y = outcome)) +
+  
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  
+  geom_errorbar(
+    aes(xmin = lower, xmax = upper),
+    width = 0,
+    orientation = "y") +
+  
+  geom_point() +
+  
+  geom_text(aes(label = round(estimate, 2)), vjust = -1) +
+  
+  facet_wrap(~ election, scales = "free_y") +
+  
+  labs(
+    title = "ATT Estimates of Pre-Tested Outcomes With VI CI",
+    x = "ATT Estimate") +
+  
+  theme_minimal()
+```
